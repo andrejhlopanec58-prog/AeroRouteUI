@@ -1,0 +1,2838 @@
+-- LocalScript: Aero Route + ProximityPrompt + Exact Jump Recorder (v5 - Share Hub & Precision Movement)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+local SAVE_KEY = "AeroRouteSave_v5"
+local LEGACY_SAVE_KEYS = { "AeroRouteSave_v4", "AeroRouteSave_v3" }
+local SHARED_FOLDER = "AeroRoute_Shared"
+local SHARED_FLAT_PREFIX = "AeroRoute_Share_"
+
+local MAX_FRAMES = 50000
+local MAX_PROMPTS = 5000
+local MAX_JUMPS = 5000
+local MAX_PAYLOAD_BYTES = 2 * 1024 * 1024 -- 2 MB лимит защиты от перегрузки
+local TEXTBOX_SAFE_LIMIT = 16000          -- порог безопасного вывода кода в TextBox на мобильных
+
+local Config = {
+	SampleInterval = 0,            -- 0 = писать каждый кадр физики (без пропусков на 60 FPS)
+	MaxSampleRateHz = 120,         -- лимит записи для 144/240 FPS экранов (компактный JSON)
+	PromptSearchRadius = 18,       -- макс. дистанция поиска ProximityPrompt
+	PromptDedupeWindow = 0.35,     -- анти-дубликат одного и того же промпта
+	AutoSaveOnStop = true,
+	LoopPlayback = false,
+	InteractKey = Enum.KeyCode.E,
+	MoveMode = "Exact",            -- "Exact" | "Lerp" | "MoveTo"
+	PositionLerp = 0.72,           -- базовый коэффициент позиции при 60 FPS (режим Lerp)
+	RotationLerp = 0.55,           -- базовый коэффициент поворота при 60 FPS (режим Lerp)
+	UseVelocityFeedforward = true, -- компенсация задержки по скорости в режиме Lerp
+	SnapDistanceThreshold = 6.0,   -- авто-снап при старте/респавне или сильном рассинхроне
+	SnapInMoveTo = false,          -- разрешить телепорт в MoveTo при отставании > SnapDistanceThreshold
+	MoveToLookahead = 0.14,        -- упреждение точки движения (сек) для MoveTo
+	MoveToCatchupDist = 1.25,      -- если отставание больше (studs) — тянуться к текущей точке
+	MoveToStopDist = 0.15,         -- зона полной остановки (без дерганья на месте)
+	MoveToRefresh = 0.10,          -- оставлено для совместимости со старыми конфигами
+	EnforceJumpVelocity = true,    -- доводить вертикальную скорость прыжка в MoveTo
+	JumpCooldown = 0.35,           -- анти-дребезг записи прыжков
+	JumpLateTolerance = 0.25,      -- пропуск слишком старых прыжков после лага
+	MaxStepDt = 0.10,              -- защита от пролета точек при фризе
+}
+
+local State = {
+	Recording = false,
+	Playing = false,
+	PlayToken = 0,
+	StartTime = 0,
+	LastSample = 0,
+	LastJumpIdx = nil,
+	LastJumpTime = -999,
+	Frames = {},        -- { t, cf, vel, state }
+	Prompts = {},       -- { t, pos, name, object }
+	Jumps = {},         -- { t, yVel, pos }
+	SavedRoutes = {},   -- [slotName] = { frames, prompts, jumps, name, author }
+	ActiveSlot = "Slot1",
+	RouteName = "",
+	RouteAuthor = "",
+	ShareIncludeRoute = true,
+	LastDrift = 0,
+	LastProgress = 0,
+	ToastText = nil,
+	ToastUntil = 0,
+	LastSharedCode = "",
+	SharedFiles = {},
+	SharedFileIdx = 1,
+}
+
+local savedHum = nil
+local savedAutoRotate = nil
+
+local HasFileAPI = (typeof(writefile) == "function")
+	and (typeof(readfile) == "function")
+	and (typeof(isfile) == "function")
+
+local HasFolderAPI = (typeof(isfolder) == "function")
+	and (typeof(makefolder) == "function")
+
+local HasListFilesAPI = (typeof(listfiles) == "function")
+
+local function isFinite(n)
+	return type(n) == "number" and n == n and n > -math.huge and n < math.huge
+end
+
+local function roundNum(n, mult)
+	if not isFinite(n) then return 0 end
+	return math.floor(n * mult + 0.5) / mult
+end
+
+local function trimStr(s)
+	if type(s) ~= "string" then return "" end
+	return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function utf8Truncate(s, maxBytes)
+	if type(s) ~= "string" then return "" end
+	if #s <= maxBytes then return s end
+	local cut = maxBytes
+	-- Не разрываем многобайтовый символ UTF-8 (кириллица / эмодзи)
+	while cut > 0 do
+		local b = string.byte(s, cut + 1)
+		if not b or b < 128 or b >= 192 then
+			break
+		end
+		cut -= 1
+	end
+	return string.sub(s, 1, cut)
+end
+
+local function sanitizeFileName(raw)
+	local s = trimStr(tostring(raw or ""))
+	s = s:gsub("[%c/\\:%*%?\"<>|]+", "_")
+	s = s:gsub("[^%w%-%._]+", "_")
+	s = s:gsub("_+", "_")
+	s = s:gsub("^[%._]+", ""):gsub("[%._]+$", "")
+	if #s > 40 then
+		s = s:sub(1, 40)
+	end
+	if s == "" then
+		s = "route_" .. tostring(os.time())
+	end
+	return s
+end
+
+local function formatBytes(len)
+	if len < 1024 then
+		return string.format("%d B", len)
+	elseif len < 1024 * 1024 then
+		return string.format("%.1f KB", len / 1024)
+	end
+	return string.format("%.2f MB", len / (1024 * 1024))
+end
+
+local function getBaseFileName(path)
+	if type(path) ~= "string" then return "" end
+	local name = path:match("[^/\\]+$")
+	return name or path
+end
+
+local function ensureSharedFolder()
+	if not HasFolderAPI then return false end
+	local okExists, exists = pcall(isfolder, SHARED_FOLDER)
+	if okExists and exists then return true end
+	local okMake = pcall(makefolder, SHARED_FOLDER)
+	if okMake then
+		local okCheck, nowExists = pcall(isfolder, SHARED_FOLDER)
+		return okCheck and nowExists
+	end
+	return false
+end
+
+local function getPlayerGui()
+	local pg = player:FindFirstChildOfClass("PlayerGui")
+	if not pg then
+		pg = player:WaitForChild("PlayerGui", 10)
+	end
+	return pg
+end
+
+local function getRoot()
+	local char = player.Character
+	if not char then return nil end
+	return char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid()
+	local char = player.Character
+	if not char then return nil end
+	return char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getPromptPosition(prompt)
+	if not prompt then return nil end
+	local parent = prompt.Parent
+	if not parent then return nil end
+	if parent:IsA("BasePart") then
+		return parent.Position
+	elseif parent:IsA("Attachment") then
+		return parent.WorldPosition
+	elseif parent:IsA("Model") then
+		local ok, pivot = pcall(function()
+			return parent:GetPivot()
+		end)
+		if ok and pivot then
+			return pivot.Position
+		end
+	end
+	return nil
+end
+
+local function getHumanoidJumpVelocity(hum)
+	if not hum then return 50 end
+	if hum.UseJumpPower then
+		return math.max(hum.JumpPower, 0)
+	end
+	local g = math.max(workspace.Gravity, 1)
+	return math.sqrt(2 * g * math.max(hum.JumpHeight, 0))
+end
+
+local function clampVelocity(vel, maxSpeed)
+	maxSpeed = maxSpeed or 220
+	if not vel then return Vector3.zero end
+	local mag = vel.Magnitude
+	if not isFinite(mag) then return Vector3.zero end
+	if mag > maxSpeed then
+		return vel.Unit * maxSpeed
+	end
+	return vel
+end
+
+local function setAutoRotateDisabled(hum, disable)
+	if disable then
+		if hum and hum.Parent then
+			if savedHum ~= hum then
+				if savedHum and savedHum.Parent and savedAutoRotate ~= nil then
+					pcall(function() savedHum.AutoRotate = savedAutoRotate end)
+				end
+				savedHum = hum
+				savedAutoRotate = hum.AutoRotate
+			end
+			if hum.AutoRotate then
+				pcall(function() hum.AutoRotate = false end)
+			end
+		end
+	else
+		if savedHum and savedHum.Parent and savedAutoRotate ~= nil then
+			pcall(function() savedHum.AutoRotate = savedAutoRotate end)
+		end
+		savedHum = nil
+		savedAutoRotate = nil
+	end
+end
+
+-- =====================================================================
+-- Кодек для компактного шаринга (CRC32 + URL-safe Base64 + LZSS + Delta)
+-- =====================================================================
+local ShareCodec = {}
+
+local CRC32_TABLE = table.create(256)
+do
+	for i = 0, 255 do
+		local c = i
+		for _ = 1, 8 do
+			if bit32.band(c, 1) == 1 then
+				c = bit32.bxor(bit32.rshift(c, 1), 0xEDB88320)
+			else
+				c = bit32.rshift(c, 1)
+			end
+		end
+		CRC32_TABLE[i + 1] = c
+	end
+end
+
+local function crc32(str)
+	local c = 0xFFFFFFFF
+	for i = 1, #str do
+		local b = string.byte(str, i)
+		local idx = bit32.band(bit32.bxor(c, b), 0xFF) + 1
+		c = bit32.bxor(CRC32_TABLE[idx], bit32.rshift(c, 8))
+	end
+	return bit32.bxor(c, 0xFFFFFFFF)
+end
+
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+local B64_ENC = table.create(64)
+local B64_DEC = {}
+do
+	for i = 1, 64 do
+		local ch = string.sub(B64_CHARS, i, i)
+		B64_ENC[i - 1] = ch
+		B64_DEC[string.byte(ch)] = i - 1
+	end
+	-- Поддержка стандартного Base64 при вставке
+	B64_DEC[string.byte("+")] = 62
+	B64_DEC[string.byte("/")] = 63
+end
+
+local function base64Encode(data)
+	local len = #data
+	if len == 0 then return "" end
+	local out = table.create(math.ceil(len / 3) * 4)
+	local oi = 1
+	local i = 1
+	while i <= len do
+		local b1 = string.byte(data, i)
+		local b2 = string.byte(data, i + 1)
+		local b3 = string.byte(data, i + 2)
+		if b3 then
+			local n = b1 * 65536 + b2 * 256 + b3
+			out[oi] = B64_ENC[math.floor(n / 262144) % 64]
+			out[oi + 1] = B64_ENC[math.floor(n / 4096) % 64]
+			out[oi + 2] = B64_ENC[math.floor(n / 64) % 64]
+			out[oi + 3] = B64_ENC[n % 64]
+			oi += 4
+		elseif b2 then
+			local n = b1 * 65536 + b2 * 256
+			out[oi] = B64_ENC[math.floor(n / 262144) % 64]
+			out[oi + 1] = B64_ENC[math.floor(n / 4096) % 64]
+			out[oi + 2] = B64_ENC[math.floor(n / 64) % 64]
+			oi += 3
+		else
+			local n = b1 * 65536
+			out[oi] = B64_ENC[math.floor(n / 262144) % 64]
+			out[oi + 1] = B64_ENC[math.floor(n / 4096) % 64]
+			oi += 2
+		end
+		i += 3
+	end
+	return table.concat(out)
+end
+
+local function base64Decode(raw)
+	local clean = raw:gsub("%s+", ""):gsub("=+$", "")
+	local len = #clean
+	if len == 0 then return "" end
+	if (len % 4) == 1 then return nil, "bad_base64_length" end
+
+	local outBytes = table.create(math.floor(len * 3 / 4))
+	local oi = 1
+	local i = 1
+	while i <= len do
+		local c1 = B64_DEC[string.byte(clean, i)]
+		local c2 = B64_DEC[string.byte(clean, i + 1)]
+		local c3b = string.byte(clean, i + 2)
+		local c4b = string.byte(clean, i + 3)
+		if c1 == nil or c2 == nil then return nil, "bad_base64_char" end
+		local c3 = c3b and B64_DEC[c3b] or nil
+		local c4 = c4b and B64_DEC[c4b] or nil
+		if c3b and c3 == nil then return nil, "bad_base64_char" end
+		if c4b and c4 == nil then return nil, "bad_base64_char" end
+
+		if c4 then
+			local n = c1 * 262144 + c2 * 4096 + c3 * 64 + c4
+			outBytes[oi] = math.floor(n / 65536) % 256
+			outBytes[oi + 1] = math.floor(n / 256) % 256
+			outBytes[oi + 2] = n % 256
+			oi += 3
+		elseif c3 then
+			local n = c1 * 262144 + c2 * 4096 + c3 * 64
+			outBytes[oi] = math.floor(n / 65536) % 256
+			outBytes[oi + 1] = math.floor(n / 256) % 256
+			oi += 2
+		else
+			local n = c1 * 262144 + c2 * 4096
+			outBytes[oi] = math.floor(n / 65536) % 256
+			oi += 1
+		end
+		if oi > MAX_PAYLOAD_BYTES + 16 then
+			return nil, "payload_too_large"
+		end
+		i += 4
+	end
+
+	local chunks = {}
+	local total = oi - 1
+	local s = 1
+	while s <= total do
+		local e = math.min(s + 2047, total)
+		chunks[#chunks + 1] = string.char(table.unpack(outBytes, s, e))
+		s = e + 1
+	end
+	return table.concat(chunks)
+end
+
+local function writeU32BE(buf, v)
+	v = math.floor(v)
+	buf[#buf + 1] = string.char(
+		math.floor(v / 16777216) % 256,
+		math.floor(v / 65536) % 256,
+		math.floor(v / 256) % 256,
+		v % 256
+	)
+end
+
+local function readU32BE(str, pos)
+	if pos + 3 > #str then return nil, pos end
+	local b1, b2, b3, b4 = string.byte(str, pos, pos + 3)
+	return ((b1 * 256 + b2) * 256 + b3) * 256 + b4, pos + 4
+end
+
+local function writeU16BE(buf, v)
+	v = math.clamp(math.floor(v), 0, 65535)
+	buf[#buf + 1] = string.char(math.floor(v / 256) % 256, v % 256)
+end
+
+local function readU16BE(str, pos)
+	if pos + 1 > #str then return nil, pos end
+	local b1, b2 = string.byte(str, pos, pos + 1)
+	return b1 * 256 + b2, pos + 2
+end
+
+local function writeI16BE(buf, v)
+	v = math.clamp(math.floor(v), -32768, 32767)
+	if v < 0 then v += 65536 end
+	buf[#buf + 1] = string.char(math.floor(v / 256) % 256, v % 256)
+end
+
+local function readI16BE(str, pos)
+	if pos + 1 > #str then return nil, pos end
+	local b1, b2 = string.byte(str, pos, pos + 1)
+	local v = b1 * 256 + b2
+	if v >= 32768 then v -= 65536 end
+	return v, pos + 2
+end
+
+local function writeUVarint(buf, n)
+	n = math.max(0, math.floor(n))
+	while n >= 128 do
+		buf[#buf + 1] = string.char((n % 128) + 128)
+		n = math.floor(n / 128)
+	end
+	buf[#buf + 1] = string.char(n)
+end
+
+local function readUVarint(str, pos)
+	local res = 0
+	local mult = 1
+	local len = #str
+	for _ = 1, 10 do
+		if pos > len then return nil, pos end
+		local byte = string.byte(str, pos)
+		pos += 1
+		if byte >= 128 then
+			res += (byte - 128) * mult
+			mult *= 128
+		else
+			res += byte * mult
+			return res, pos
+		end
+	end
+	return nil, pos
+end
+
+local function writeSVarint(buf, n)
+	n = math.floor(n)
+	if n >= 0 then
+		writeUVarint(buf, n * 2)
+	else
+		writeUVarint(buf, (-n) * 2 - 1)
+	end
+end
+
+local function readSVarint(str, pos)
+	local u, newPos = readUVarint(str, pos)
+	if u == nil then return nil, newPos end
+	if (u % 2) == 0 then
+		return math.floor(u / 2), newPos
+	else
+		return -math.floor((u + 1) / 2), newPos
+	end
+end
+
+local function cframeToQuantQuat(cf)
+	local _, _, _, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+	local trace = r00 + r11 + r22
+	local qx, qy, qz, qw
+	if trace > 0 then
+		local s = math.sqrt(trace + 1.0) * 2.0
+		qw = 0.25 * s
+		qx = (r21 - r12) / s
+		qy = (r02 - r20) / s
+		qz = (r10 - r01) / s
+	elseif r00 > r11 and r00 > r22 then
+		local s = math.sqrt(1.0 + r00 - r11 - r22) * 2.0
+		qw = (r21 - r12) / s
+		qx = 0.25 * s
+		qy = (r01 + r10) / s
+		qz = (r02 + r20) / s
+	elseif r11 > r22 then
+		local s = math.sqrt(1.0 + r11 - r00 - r22) * 2.0
+		qw = (r02 - r20) / s
+		qx = (r01 + r10) / s
+		qy = 0.25 * s
+		qz = (r12 + r21) / s
+	else
+		local s = math.sqrt(1.0 + r22 - r00 - r11) * 2.0
+		qw = (r10 - r01) / s
+		qx = (r02 + r20) / s
+		qy = (r12 + r21) / s
+		qz = 0.25 * s
+	end
+	local mag = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+	if mag < 1e-12 then
+		return 0, 0, 0, 32767
+	end
+	qx, qy, qz, qw = qx / mag, qy / mag, qz / mag, qw / mag
+	if qw < 0 then
+		qx, qy, qz, qw = -qx, -qy, -qz, -qw
+	end
+	return math.clamp(math.floor(qx * 32767 + 0.5), -32767, 32767),
+		math.clamp(math.floor(qy * 32767 + 0.5), -32767, 32767),
+		math.clamp(math.floor(qz * 32767 + 0.5), -32767, 32767),
+		math.clamp(math.floor(qw * 32767 + 0.5), -32767, 32767)
+end
+
+local function quantQuatToCFrame(x, y, z, iqX, iqY, iqZ, iqW)
+	local qx = iqX / 32767
+	local qy = iqY / 32767
+	local qz = iqZ / 32767
+	local qw = iqW / 32767
+	local mag = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+	if mag < 1e-9 then
+		return CFrame.new(x, y, z)
+	end
+	return CFrame.new(x, y, z, qx / mag, qy / mag, qz / mag, qw / mag)
+end
+
+local function lzssCompress(data)
+	local n = #data
+	local out = {}
+	writeU32BE(out, n)
+	local ht = {}
+	local i = 1
+	while i <= n do
+		local flagIdx = #out + 1
+		out[flagIdx] = ""
+		local flags = 0
+		for bit = 0, 7 do
+			if i > n then break end
+			local bestLen = 0
+			local bestDist = 0
+			if i + 2 <= n then
+				local b1, b2, b3 = string.byte(data, i, i + 2)
+				local h = b1 * 65536 + b2 * 256 + b3
+				local cand = ht[h]
+				if cand and (i - cand) >= 1 and (i - cand) <= 4096 then
+					local maxL = math.min(18, n - i + 1)
+					local l = 0
+					while l < maxL and string.byte(data, cand + l) == string.byte(data, i + l) do
+						l += 1
+					end
+					if l >= 3 then
+						bestLen = l
+						bestDist = i - cand
+					end
+				end
+				ht[h] = i
+			end
+			if bestLen >= 3 then
+				flags = bit32.bor(flags, bit32.lshift(1, bit))
+				local dm1 = bestDist - 1
+				local lm3 = bestLen - 3
+				local c1 = bit32.rshift(dm1, 4)
+				local c2 = bit32.bor(bit32.lshift(bit32.band(dm1, 15), 4), lm3)
+				out[#out + 1] = string.char(c1, c2)
+				for k = 1, bestLen - 1 do
+					local p = i + k
+					if p + 2 <= n then
+						local hb1, hb2, hb3 = string.byte(data, p, p + 2)
+						ht[hb1 * 65536 + hb2 * 256 + hb3] = p
+					end
+				end
+				i += bestLen
+			else
+				out[#out + 1] = string.sub(data, i, i)
+				i += 1
+			end
+		end
+		out[flagIdx] = string.char(flags)
+	end
+	return table.concat(out)
+end
+
+local function lzssDecompress(comp)
+	if #comp < 4 then return nil, "truncated_lzss" end
+	local rawLen, pos = readU32BE(comp, 1)
+	if not rawLen or rawLen > MAX_PAYLOAD_BYTES then
+		return nil, "lzss_size_limit"
+	end
+	local outBytes = table.create(rawLen)
+	local oi = 1
+	local clen = #comp
+	while pos <= clen and (oi - 1) < rawLen do
+		local flags = string.byte(comp, pos)
+		pos += 1
+		for bit = 0, 7 do
+			if (oi - 1) >= rawLen then break end
+			if bit32.band(bit32.rshift(flags, bit), 1) == 1 then
+				if pos + 1 > clen then return nil, "truncated_lzss_match" end
+				local b1, b2 = string.byte(comp, pos, pos + 1)
+				pos += 2
+				local dist = bit32.bor(bit32.lshift(b1, 4), bit32.rshift(b2, 4)) + 1
+				local length = bit32.band(b2, 15) + 3
+				if dist > (oi - 1) then return nil, "bad_lzss_offset" end
+				for _ = 1, length do
+					if (oi - 1) >= rawLen then break end
+					outBytes[oi] = outBytes[oi - dist]
+					oi += 1
+				end
+			else
+				if pos > clen then return nil, "truncated_lzss_lit" end
+				outBytes[oi] = string.byte(comp, pos)
+				pos += 1
+				oi += 1
+			end
+		end
+	end
+	if (oi - 1) ~= rawLen then
+		return nil, "lzss_length_mismatch"
+	end
+	local chunks = {}
+	local s = 1
+	while s <= rawLen do
+		local e = math.min(s + 2047, rawLen)
+		chunks[#chunks + 1] = string.char(table.unpack(outBytes, s, e))
+		s = e + 1
+	end
+	return table.concat(chunks)
+end
+
+local function wrapWithCRC(prefix, payload)
+	local sum = crc32(payload)
+	local hdr = string.char(
+		math.floor(sum / 16777216) % 256,
+		math.floor(sum / 65536) % 256,
+		math.floor(sum / 256) % 256,
+		sum % 256
+	)
+	return prefix .. base64Encode(hdr .. payload)
+end
+
+local function unwrapWithCRC(b64body)
+	local raw, err = base64Decode(b64body)
+	if not raw then return nil, err end
+	if #raw < 4 then return nil, "truncated_code" end
+	local expectedCRC, pos = readU32BE(raw, 1)
+	local payload = string.sub(raw, pos)
+	if crc32(payload) ~= expectedCRC then
+		return nil, "crc_mismatch"
+	end
+	return payload, nil
+end
+
+local function encodeBinaryBundle(metaObj, frames, prompts, jumps)
+	local buf = {}
+	buf[#buf + 1] = string.char(1) -- версия бинарного формата
+
+	local metaJson = HttpService:JSONEncode(metaObj)
+	writeU32BE(buf, #metaJson)
+	buf[#buf + 1] = metaJson
+
+	-- Словарь состояний Humanoid
+	local stateList = {}
+	local stateToIdx = {}
+	for _, f in ipairs(frames) do
+		local s = tostring(f.state or "Running")
+		if #s > 64 then s = utf8Truncate(s, 64) end
+		if not stateToIdx[s] and #stateList < 250 then
+			stateList[#stateList + 1] = s
+			stateToIdx[s] = #stateList
+		end
+	end
+	if #stateList == 0 then
+		stateList[1] = "Running"
+		stateToIdx["Running"] = 1
+	end
+
+	buf[#buf + 1] = string.char(#stateList)
+	for _, s in ipairs(stateList) do
+		buf[#buf + 1] = string.char(#s)
+		buf[#buf + 1] = s
+	end
+
+	local frameCount = math.min(#frames, MAX_FRAMES)
+	writeU32BE(buf, frameCount)
+	local prevT, prevDt = 0, 0
+	local prevX, prevY, prevZ = 0, 0, 0
+	local prevQx, prevQy, prevQz, prevQw = 0, 0, 0, 32767
+	local prevVx, prevVy, prevVz = 0, 0, 0
+	local prevS = 1
+
+	for i = 1, frameCount do
+		local f = frames[i]
+		local ti = math.floor((isFinite(f.t) and f.t or 0) * 10000 + 0.5)
+		local dti = ti - prevT
+		local pos = f.cf.Position
+		local xi = math.floor(pos.X * 1000 + 0.5)
+		local yi = math.floor(pos.Y * 1000 + 0.5)
+		local zi = math.floor(pos.Z * 1000 + 0.5)
+		local qx, qy, qz, qw = cframeToQuantQuat(f.cf)
+		local v = f.vel or Vector3.zero
+		local vxi = math.floor(v.X * 100 + 0.5)
+		local vyi = math.floor(v.Y * 100 + 0.5)
+		local vzi = math.floor(v.Z * 100 + 0.5)
+		local si = stateToIdx[tostring(f.state or "Running")] or 1
+
+		local flags = 0
+		if dti ~= prevDt then flags = bit32.bor(flags, 1) end
+		if xi ~= prevX or yi ~= prevY or zi ~= prevZ then flags = bit32.bor(flags, 2) end
+		if qx ~= prevQx or qy ~= prevQy or qz ~= prevQz or qw ~= prevQw then flags = bit32.bor(flags, 4) end
+		if vxi ~= prevVx or vyi ~= prevVy or vzi ~= prevVz then flags = bit32.bor(flags, 8) end
+		if si ~= prevS then flags = bit32.bor(flags, 16) end
+
+		buf[#buf + 1] = string.char(flags)
+		if bit32.band(flags, 1) ~= 0 then
+			writeSVarint(buf, dti - prevDt)
+		end
+		if bit32.band(flags, 2) ~= 0 then
+			writeSVarint(buf, xi - prevX)
+			writeSVarint(buf, yi - prevY)
+			writeSVarint(buf, zi - prevZ)
+		end
+		if bit32.band(flags, 4) ~= 0 then
+			writeI16BE(buf, qx)
+			writeI16BE(buf, qy)
+			writeI16BE(buf, qz)
+			writeI16BE(buf, qw)
+		end
+		if bit32.band(flags, 8) ~= 0 then
+			writeSVarint(buf, vxi - prevVx)
+			writeSVarint(buf, vyi - prevVy)
+			writeSVarint(buf, vzi - prevVz)
+		end
+		if bit32.band(flags, 16) ~= 0 then
+			buf[#buf + 1] = string.char(si)
+		end
+
+		prevT, prevDt = ti, dti
+		prevX, prevY, prevZ = xi, yi, zi
+		prevQx, prevQy, prevQz, prevQw = qx, qy, qz, qw
+		prevVx, prevVy, prevVz = vxi, vyi, vzi
+		prevS = si
+	end
+
+	local promptCount = math.min(#prompts, MAX_PROMPTS)
+	writeU32BE(buf, promptCount)
+	for i = 1, promptCount do
+		local p = prompts[i]
+		local ti = math.max(0, math.floor((isFinite(p.t) and p.t or 0) * 10000 + 0.5))
+		writeUVarint(buf, ti)
+		writeSVarint(buf, math.floor(p.pos.X * 1000 + 0.5))
+		writeSVarint(buf, math.floor(p.pos.Y * 1000 + 0.5))
+		writeSVarint(buf, math.floor(p.pos.Z * 1000 + 0.5))
+		local name = tostring(p.name or "")
+		if #name > 1000 then name = utf8Truncate(name, 1000) end
+		writeU16BE(buf, #name)
+		if #name > 0 then buf[#buf + 1] = name end
+	end
+
+	local jumpCount = math.min(#jumps, MAX_JUMPS)
+	writeU32BE(buf, jumpCount)
+	for i = 1, jumpCount do
+		local j = jumps[i]
+		local ti = math.max(0, math.floor((isFinite(j.t) and j.t or 0) * 10000 + 0.5))
+		writeUVarint(buf, ti)
+		writeSVarint(buf, math.floor((isFinite(j.yVel) and j.yVel or 50) * 100 + 0.5))
+		if j.pos then
+			buf[#buf + 1] = string.char(1)
+			writeSVarint(buf, math.floor(j.pos.X * 1000 + 0.5))
+			writeSVarint(buf, math.floor(j.pos.Y * 1000 + 0.5))
+			writeSVarint(buf, math.floor(j.pos.Z * 1000 + 0.5))
+		else
+			buf[#buf + 1] = string.char(0)
+		end
+	end
+
+	return table.concat(buf)
+end
+
+local function decodeBinaryBundle(bin)
+	local blen = #bin
+	if blen < 10 then return nil, "truncated_bundle" end
+	local ver = string.byte(bin, 1)
+	if ver ~= 1 then return nil, "unsupported_bin_version" end
+	local pos = 2
+
+	local metaLen
+	metaLen, pos = readU32BE(bin, pos)
+	if not metaLen or pos + metaLen - 1 > blen or metaLen > 100000 then
+		return nil, "bad_meta_len"
+	end
+	local metaStr = string.sub(bin, pos, pos + metaLen - 1)
+	pos += metaLen
+	local okMeta, meta = pcall(function() return HttpService:JSONDecode(metaStr) end)
+	if not okMeta or type(meta) ~= "table" then
+		return nil, "bad_meta_json"
+	end
+
+	if pos > blen then return nil, "truncated_states" end
+	local stateCount = string.byte(bin, pos)
+	pos += 1
+	local states = table.create(stateCount)
+	for i = 1, stateCount do
+		if pos > blen then return nil, "truncated_state_len" end
+		local sl = string.byte(bin, pos)
+		pos += 1
+		if pos + sl - 1 > blen then return nil, "truncated_state_str" end
+		states[i] = string.sub(bin, pos, pos + sl - 1)
+		pos += sl
+	end
+
+	local frameCount
+	frameCount, pos = readU32BE(bin, pos)
+	if not frameCount or frameCount > MAX_FRAMES then
+		return nil, "bad_frame_count"
+	end
+
+	local frames = table.create(frameCount)
+	local prevT, prevDt = 0, 0
+	local prevX, prevY, prevZ = 0, 0, 0
+	local prevQx, prevQy, prevQz, prevQw = 0, 0, 0, 32767
+	local prevVx, prevVy, prevVz = 0, 0, 0
+	local prevS = 1
+
+	for i = 1, frameCount do
+		if pos > blen then return nil, "truncated_frame" end
+		local flags = string.byte(bin, pos)
+		pos += 1
+
+		local dti = prevDt
+		if bit32.band(flags, 1) ~= 0 then
+			local ddt
+			ddt, pos = readSVarint(bin, pos)
+			if ddt == nil then return nil, "bad_dt" end
+			dti = prevDt + ddt
+		end
+		local ti = prevT + dti
+
+		local xi, yi, zi = prevX, prevY, prevZ
+		if bit32.band(flags, 2) ~= 0 then
+			local dx, dy, dz
+			dx, pos = readSVarint(bin, pos)
+			dy, pos = readSVarint(bin, pos)
+			dz, pos = readSVarint(bin, pos)
+			if dx == nil or dy == nil or dz == nil then return nil, "bad_pos" end
+			xi, yi, zi = prevX + dx, prevY + dy, prevZ + dz
+		end
+
+		local qx, qy, qz, qw = prevQx, prevQy, prevQz, prevQw
+		if bit32.band(flags, 4) ~= 0 then
+			qx, pos = readI16BE(bin, pos)
+			qy, pos = readI16BE(bin, pos)
+			qz, pos = readI16BE(bin, pos)
+			qw, pos = readI16BE(bin, pos)
+			if qx == nil or qy == nil or qz == nil or qw == nil then return nil, "bad_rot" end
+		end
+
+		local vxi, vyi, vzi = prevVx, prevVy, prevVz
+		if bit32.band(flags, 8) ~= 0 then
+			local dvx, dvy, dvz
+			dvx, pos = readSVarint(bin, pos)
+			dvy, pos = readSVarint(bin, pos)
+			dvz, pos = readSVarint(bin, pos)
+			if dvx == nil or dvy == nil or dvz == nil then return nil, "bad_vel" end
+			vxi, vyi, vzi = prevVx + dvx, prevVy + dvy, prevVz + dvz
+		end
+
+		local si = prevS
+		if bit32.band(flags, 16) ~= 0 then
+			if pos > blen then return nil, "bad_state" end
+			si = string.byte(bin, pos)
+			pos += 1
+		end
+
+		frames[i] = {
+			t = ti / 10000,
+			cf = quantQuatToCFrame(xi / 1000, yi / 1000, zi / 1000, qx, qy, qz, qw),
+			vel = clampVelocity(Vector3.new(vxi / 100, vyi / 100, vzi / 100), 220),
+			state = states[si] or "Running",
+		}
+
+		prevT, prevDt = ti, dti
+		prevX, prevY, prevZ = xi, yi, zi
+		prevQx, prevQy, prevQz, prevQw = qx, qy, qz, qw
+		prevVx, prevVy, prevVz = vxi, vyi, vzi
+		prevS = si
+	end
+
+	local promptCount
+	promptCount, pos = readU32BE(bin, pos)
+	if not promptCount or promptCount > MAX_PROMPTS then
+		return nil, "bad_prompt_count"
+	end
+	local prompts = table.create(promptCount)
+	for i = 1, promptCount do
+		local ti, xi, yi, zi, nl
+		ti, pos = readUVarint(bin, pos)
+		xi, pos = readSVarint(bin, pos)
+		yi, pos = readSVarint(bin, pos)
+		zi, pos = readSVarint(bin, pos)
+		nl, pos = readU16BE(bin, pos)
+		if ti == nil or xi == nil or yi == nil or zi == nil or nl == nil or pos + nl - 1 > blen then
+			return nil, "bad_prompt"
+		end
+		local pname = (nl > 0) and string.sub(bin, pos, pos + nl - 1) or ""
+		pos += nl
+		prompts[i] = {
+			t = ti / 10000,
+			pos = Vector3.new(xi / 1000, yi / 1000, zi / 1000),
+			name = pname,
+		}
+	end
+
+	local jumpCount
+	jumpCount, pos = readU32BE(bin, pos)
+	if not jumpCount or jumpCount > MAX_JUMPS then
+		return nil, "bad_jump_count"
+	end
+	local jumps = table.create(jumpCount)
+	for i = 1, jumpCount do
+		local ti, yvi
+		ti, pos = readUVarint(bin, pos)
+		yvi, pos = readSVarint(bin, pos)
+		if ti == nil or yvi == nil or pos > blen then
+			return nil, "bad_jump"
+		end
+		local hasPos = string.byte(bin, pos)
+		pos += 1
+		local jpos = nil
+		if hasPos == 1 then
+			local jx, jy, jz
+			jx, pos = readSVarint(bin, pos)
+			jy, pos = readSVarint(bin, pos)
+			jz, pos = readSVarint(bin, pos)
+			if jx == nil or jy == nil or jz == nil then return nil, "bad_jump_pos" end
+			jpos = Vector3.new(jx / 1000, jy / 1000, jz / 1000)
+		end
+		jumps[i] = {
+			t = ti / 10000,
+			yVel = yvi / 100,
+			pos = jpos,
+		}
+	end
+
+	table.sort(frames, function(a, b) return a.t < b.t end)
+	table.sort(prompts, function(a, b) return a.t < b.t end)
+	table.sort(jumps, function(a, b) return a.t < b.t end)
+
+	return {
+		version = tonumber(meta.v) or 5,
+		name = tostring(meta.name or ""),
+		author = tostring(meta.author or ""),
+		activeSlot = meta.activeSlot,
+		config = meta.config,
+		route = { frames = frames, prompts = prompts, jumps = jumps },
+	}, nil
+end
+
+function ShareCodec:EncodeConfigOnly(metaObj)
+	local payload = HttpService:JSONEncode(metaObj)
+	return wrapWithCRC("AERO5C:", payload), #payload
+end
+
+function ShareCodec:EncodeFull(metaObj, frames, prompts, jumps)
+	local bin = encodeBinaryBundle(metaObj, frames, prompts, jumps)
+	if #bin >= 32 then
+		local comp = lzssCompress(bin)
+		if #comp < #bin then
+			return wrapWithCRC("AERO5Z:", comp), #bin
+		end
+	end
+	return wrapWithCRC("AERO5R:", bin), #bin
+end
+
+function ShareCodec:Decode(rawInput)
+	local s = trimStr(rawInput)
+	-- Снимаем случайные обрамляющие кавычки/бэктики (Discord/Telegram)
+	s = s:gsub("^`+", ""):gsub("`+$", "")
+	s = trimStr(s)
+	if s == "" then return nil, "empty" end
+
+	local prefix, body = s:match("^(AERO5[CRZ]):(.*)$")
+	if not prefix then
+		for line in s:gmatch("[^\r\n]+") do
+			local cl = trimStr(line):gsub("^`+", ""):gsub("`+$", "")
+			cl = trimStr(cl)
+			local p2, b2 = cl:match("^(AERO5[CRZ]):([A-Za-z0-9%-%_%/%=%+%s]+)$")
+			if p2 then
+				prefix, body = p2, b2
+				break
+			end
+		end
+	end
+	if prefix then
+		local payload, err = unwrapWithCRC(body)
+		if not payload then return nil, err end
+
+		if prefix == "AERO5C" then
+			local ok, meta = pcall(function() return HttpService:JSONDecode(payload) end)
+			if not ok or type(meta) ~= "table" then return nil, "invalid_config_json" end
+			return {
+				isConfigOnly = true,
+				version = tonumber(meta.v) or 5,
+				name = tostring(meta.name or ""),
+				author = tostring(meta.author or ""),
+				activeSlot = meta.activeSlot,
+				config = meta.config,
+			}, nil
+		elseif prefix == "AERO5Z" then
+			local bin, lzErr = lzssDecompress(payload)
+			if not bin then return nil, lzErr end
+			return decodeBinaryBundle(bin)
+		else
+			return decodeBinaryBundle(payload)
+		end
+	end
+
+	return nil, "not_aero5"
+end
+
+-- =====================================================================
+-- Утилиты маршрута и сериализации JSON (обратная совместимость v3/v4/v5)
+-- =====================================================================
+local function backfillVelocities(frames)
+	local count = #frames
+	if count == 0 then return end
+	if count == 1 then
+		if not frames[1].vel then frames[1].vel = Vector3.zero end
+		return
+	end
+	for i = 1, count do
+		if not frames[i].vel then
+			local a, b
+			if i == 1 then
+				a, b = frames[1], frames[2]
+			elseif i == count then
+				a, b = frames[count - 1], frames[count]
+			else
+				a, b = frames[i - 1], frames[i + 1]
+			end
+			local dt = b.t - a.t
+			if dt > 1e-4 then
+				frames[i].vel = clampVelocity((b.cf.Position - a.cf.Position) / dt, 220)
+			else
+				frames[i].vel = Vector3.zero
+			end
+		end
+	end
+end
+
+local function serializeFrames(frames)
+	local count = math.min(#frames, MAX_FRAMES)
+	local outFrames = table.create(count)
+	for i = 1, count do
+		local f = frames[i]
+		local c = { f.cf:GetComponents() }
+		for k = 1, 12 do
+			c[k] = roundNum(c[k], (k <= 3) and 1000 or 10000)
+		end
+		local v = f.vel or Vector3.zero
+		outFrames[i] = {
+			t = roundNum(f.t, 10000),
+			c = c,
+			v = { roundNum(v.X, 100), roundNum(v.Y, 100), roundNum(v.Z, 100) },
+			s = f.state or "Running",
+		}
+	end
+	return outFrames
+end
+
+local function serializePrompts(prompts)
+	local count = math.min(#prompts, MAX_PROMPTS)
+	local outPrompts = table.create(count)
+	for i = 1, count do
+		local p = prompts[i]
+		outPrompts[i] = {
+			t = roundNum(p.t, 10000),
+			pos = { roundNum(p.pos.X, 1000), roundNum(p.pos.Y, 1000), roundNum(p.pos.Z, 1000) },
+			name = p.name,
+		}
+	end
+	return outPrompts
+end
+
+local function serializeJumps(jumps)
+	local count = math.min(#jumps, MAX_JUMPS)
+	local outJumps = table.create(count)
+	for i = 1, count do
+		local j = jumps[i]
+		local entry = {
+			t = roundNum(j.t, 10000),
+			yVel = roundNum(j.yVel, 100),
+		}
+		if j.pos then
+			entry.pos = { roundNum(j.pos.X, 1000), roundNum(j.pos.Y, 1000), roundNum(j.pos.Z, 1000) }
+		end
+		outJumps[i] = entry
+	end
+	return outJumps
+end
+
+local function decodeRouteTable(data)
+	if type(data) ~= "table" then return nil end
+
+	local frames = {}
+	local rawFrames = data.frames or {}
+	local maxF = math.min(#rawFrames, MAX_FRAMES)
+	for i = 1, maxF do
+		local item = rawFrames[i]
+		if type(item) == "table" and type(item.c) == "table" and #item.c == 12 then
+			local comps = table.create(12)
+			local valid = true
+			for k = 1, 12 do
+				local val = tonumber(item.c[k])
+				if not isFinite(val) then valid = false break end
+				comps[k] = val
+			end
+			if valid then
+				local vel = nil
+				if type(item.v) == "table" and #item.v == 3 then
+					local vx, vy, vz = tonumber(item.v[1]), tonumber(item.v[2]), tonumber(item.v[3])
+					if isFinite(vx) and isFinite(vy) and isFinite(vz) then
+						vel = clampVelocity(Vector3.new(vx, vy, vz), 220)
+					end
+				end
+				local tVal = tonumber(item.t)
+				table.insert(frames, {
+					t = isFinite(tVal) and math.max(0, tVal) or 0,
+					cf = CFrame.new(unpack(comps)),
+					vel = vel,
+					state = tostring(item.s or "Running"),
+				})
+			end
+		end
+	end
+	table.sort(frames, function(a, b) return a.t < b.t end)
+	backfillVelocities(frames)
+
+	local prompts = {}
+	local rawPrompts = data.prompts or {}
+	local maxP = math.min(#rawPrompts, MAX_PROMPTS)
+	for i = 1, maxP do
+		local item = rawPrompts[i]
+		if type(item) == "table" then
+			local posTbl = type(item.pos) == "table" and item.pos or { 0, 0, 0 }
+			local px, py, pz = tonumber(posTbl[1]) or 0, tonumber(posTbl[2]) or 0, tonumber(posTbl[3]) or 0
+			local tVal = tonumber(item.t)
+			if isFinite(px) and isFinite(py) and isFinite(pz) then
+				table.insert(prompts, {
+					t = isFinite(tVal) and math.max(0, tVal) or 0,
+					pos = Vector3.new(px, py, pz),
+					name = tostring(item.name or ""),
+				})
+			end
+		end
+	end
+	table.sort(prompts, function(a, b) return a.t < b.t end)
+
+	local jumps = {}
+	local rawJumps = data.jumps or {}
+	local maxJ = math.min(#rawJumps, MAX_JUMPS)
+	for i = 1, maxJ do
+		local item = rawJumps[i]
+		if type(item) == "table" then
+			local pos = nil
+			if type(item.pos) == "table" and #item.pos == 3 then
+				local jx, jy, jz = tonumber(item.pos[1]), tonumber(item.pos[2]), tonumber(item.pos[3])
+				if isFinite(jx) and isFinite(jy) and isFinite(jz) then
+					pos = Vector3.new(jx, jy, jz)
+				end
+			end
+			local tVal = tonumber(item.t)
+			local yVal = tonumber(item.yVel)
+			table.insert(jumps, {
+				t = isFinite(tVal) and math.max(0, tVal) or 0,
+				yVel = isFinite(yVal) and math.clamp(yVal, 0, 500) or 50,
+				pos = pos,
+			})
+		end
+	end
+	table.sort(jumps, function(a, b) return a.t < b.t end)
+
+	return {
+		name = type(data.name) == "string" and data.name or "",
+		author = type(data.author) == "string" and data.author or "",
+		frames = frames,
+		prompts = prompts,
+		jumps = jumps,
+	}
+end
+
+local function serializeRoute(frames, prompts, jumps)
+	return HttpService:JSONEncode({
+		version = 5,
+		name = State.RouteName,
+		author = State.RouteAuthor,
+		frames = serializeFrames(frames),
+		prompts = serializePrompts(prompts),
+		jumps = serializeJumps(jumps),
+	})
+end
+
+local function deserializeRoute(raw)
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not ok or type(data) ~= "table" then return nil end
+	return decodeRouteTable(data)
+end
+
+local function cloneCurrentRoute()
+	local clonedFrames = table.create(#State.Frames)
+	for i, f in ipairs(State.Frames) do
+		clonedFrames[i] = { t = f.t, cf = f.cf, vel = f.vel, state = f.state }
+	end
+	local clonedPrompts = table.create(#State.Prompts)
+	for i, p in ipairs(State.Prompts) do
+		clonedPrompts[i] = { t = p.t, pos = p.pos, name = p.name, object = p.object }
+	end
+	local clonedJumps = table.create(#State.Jumps)
+	for i, j in ipairs(State.Jumps) do
+		clonedJumps[i] = { t = j.t, yVel = j.yVel, pos = j.pos }
+	end
+	return clonedFrames, clonedPrompts, clonedJumps
+end
+
+local function persistSlot(slotName)
+	local clonedFrames, clonedPrompts, clonedJumps = cloneCurrentRoute()
+	State.SavedRoutes[slotName] = {
+		name = State.RouteName,
+		author = State.RouteAuthor,
+		frames = clonedFrames,
+		prompts = clonedPrompts,
+		jumps = clonedJumps,
+	}
+
+	if HasFileAPI then
+		local path = SAVE_KEY .. "_" .. slotName .. ".json"
+		pcall(writefile, path, serializeRoute(clonedFrames, clonedPrompts, clonedJumps))
+	end
+end
+
+local function tryReadSlotPath(path)
+	local exists = false
+	pcall(function() exists = isfile(path) end)
+	if not exists then return false end
+	local ok, content = pcall(readfile, path)
+	if ok and content then
+		local decoded = deserializeRoute(content)
+		if decoded and #decoded.frames > 0 then
+			State.Frames = decoded.frames
+			State.Prompts = decoded.prompts
+			State.Jumps = decoded.jumps
+			if decoded.name ~= "" then State.RouteName = decoded.name end
+			if decoded.author ~= "" then State.RouteAuthor = decoded.author end
+			return true
+		end
+	end
+	return false
+end
+
+local function loadSlot(slotName)
+	if HasFileAPI then
+		if tryReadSlotPath(SAVE_KEY .. "_" .. slotName .. ".json") then
+			return true
+		end
+		for _, legacyKey in ipairs(LEGACY_SAVE_KEYS) do
+			if tryReadSlotPath(legacyKey .. "_" .. slotName .. ".json") then
+				return true
+			end
+		end
+	end
+
+	local mem = State.SavedRoutes[slotName]
+	if mem and #mem.frames > 0 then
+		State.Frames = table.clone(mem.frames)
+		State.Prompts = table.clone(mem.prompts)
+		State.Jumps = table.clone(mem.jumps or {})
+		if mem.name and mem.name ~= "" then State.RouteName = mem.name end
+		if mem.author and mem.author ~= "" then State.RouteAuthor = mem.author end
+		backfillVelocities(State.Frames)
+		return true
+	end
+	return false
+end
+
+local ConfigManager = {
+	FileName = "AeroRoute_SharedProfile.json",
+}
+
+local function captureConfig()
+	return {
+		SampleInterval = Config.SampleInterval,
+		MaxSampleRateHz = Config.MaxSampleRateHz,
+		PromptSearchRadius = Config.PromptSearchRadius,
+		PromptDedupeWindow = Config.PromptDedupeWindow,
+		AutoSaveOnStop = Config.AutoSaveOnStop,
+		LoopPlayback = Config.LoopPlayback,
+		InteractKey = Config.InteractKey.Name,
+		MoveMode = Config.MoveMode,
+		PositionLerp = Config.PositionLerp,
+		RotationLerp = Config.RotationLerp,
+		UseVelocityFeedforward = Config.UseVelocityFeedforward,
+		SnapDistanceThreshold = Config.SnapDistanceThreshold,
+		SnapInMoveTo = Config.SnapInMoveTo,
+		MoveToLookahead = Config.MoveToLookahead,
+		MoveToCatchupDist = Config.MoveToCatchupDist,
+		MoveToStopDist = Config.MoveToStopDist,
+		MoveToRefresh = Config.MoveToRefresh,
+		EnforceJumpVelocity = Config.EnforceJumpVelocity,
+		JumpCooldown = Config.JumpCooldown,
+		JumpLateTolerance = Config.JumpLateTolerance,
+		MaxStepDt = Config.MaxStepDt,
+	}
+end
+
+local function applyConfig(tbl, fileVersion)
+	if type(tbl) ~= "table" then return end
+	if isFinite(tbl.SampleInterval) then
+		Config.SampleInterval = math.clamp(tbl.SampleInterval, 0, 1)
+		-- Для старых профилей v3/v4 со значением 0.016 убираем пропуск кадров
+		if (not fileVersion or fileVersion < 5) and math.abs(Config.SampleInterval - 0.016) < 0.0005 then
+			Config.SampleInterval = 0
+		end
+	end
+	if isFinite(tbl.MaxSampleRateHz) then Config.MaxSampleRateHz = math.clamp(tbl.MaxSampleRateHz, 15, 240) end
+	if isFinite(tbl.PromptSearchRadius) then Config.PromptSearchRadius = math.clamp(tbl.PromptSearchRadius, 1, 200) end
+	if isFinite(tbl.PromptDedupeWindow) then Config.PromptDedupeWindow = math.clamp(tbl.PromptDedupeWindow, 0.05, 2) end
+	if type(tbl.AutoSaveOnStop) == "boolean" then Config.AutoSaveOnStop = tbl.AutoSaveOnStop end
+	if type(tbl.LoopPlayback) == "boolean" then Config.LoopPlayback = tbl.LoopPlayback end
+	if type(tbl.MoveMode) == "string" and (tbl.MoveMode == "Exact" or tbl.MoveMode == "Lerp" or tbl.MoveMode == "MoveTo") then
+		Config.MoveMode = tbl.MoveMode
+	end
+	if isFinite(tbl.PositionLerp) then Config.PositionLerp = math.clamp(tbl.PositionLerp, 0.05, 1) end
+	if isFinite(tbl.RotationLerp) then Config.RotationLerp = math.clamp(tbl.RotationLerp, 0.05, 1) end
+	if type(tbl.UseVelocityFeedforward) == "boolean" then Config.UseVelocityFeedforward = tbl.UseVelocityFeedforward end
+	if isFinite(tbl.SnapDistanceThreshold) then Config.SnapDistanceThreshold = math.clamp(tbl.SnapDistanceThreshold, 1, 50) end
+	if type(tbl.SnapInMoveTo) == "boolean" then Config.SnapInMoveTo = tbl.SnapInMoveTo end
+	if isFinite(tbl.MoveToLookahead) then Config.MoveToLookahead = math.clamp(tbl.MoveToLookahead, 0.02, 0.8) end
+	if isFinite(tbl.MoveToCatchupDist) then Config.MoveToCatchupDist = math.clamp(tbl.MoveToCatchupDist, 0.2, 10) end
+	if isFinite(tbl.MoveToStopDist) then Config.MoveToStopDist = math.clamp(tbl.MoveToStopDist, 0.02, 2) end
+	if isFinite(tbl.MoveToRefresh) then Config.MoveToRefresh = math.clamp(tbl.MoveToRefresh, 0.02, 2) end
+	if type(tbl.EnforceJumpVelocity) == "boolean" then Config.EnforceJumpVelocity = tbl.EnforceJumpVelocity end
+	if isFinite(tbl.JumpCooldown) then Config.JumpCooldown = math.clamp(tbl.JumpCooldown, 0.1, 2) end
+	if isFinite(tbl.JumpLateTolerance) then Config.JumpLateTolerance = math.clamp(tbl.JumpLateTolerance, 0.05, 1) end
+	if isFinite(tbl.MaxStepDt) then Config.MaxStepDt = math.clamp(tbl.MaxStepDt, 0.02, 0.5) end
+	if type(tbl.InteractKey) == "string" then
+		local ok, key = pcall(function() return Enum.KeyCode[tbl.InteractKey] end)
+		if ok and typeof(key) == "EnumItem" then Config.InteractKey = key end
+	end
+end
+
+local function buildMetaObject()
+	return {
+		v = 5,
+		name = utf8Truncate(trimStr(State.RouteName), 96),
+		author = utf8Truncate(trimStr(State.RouteAuthor), 64),
+		activeSlot = State.ActiveSlot,
+		config = captureConfig(),
+	}
+end
+
+function ConfigManager:ExportJSON(includeRoute)
+	local payload = {
+		version = 5,
+		name = utf8Truncate(trimStr(State.RouteName), 96),
+		author = utf8Truncate(trimStr(State.RouteAuthor), 64),
+		activeSlot = State.ActiveSlot,
+		config = captureConfig(),
+	}
+	if includeRoute ~= false then
+		payload.route = {
+			frames = serializeFrames(State.Frames),
+			prompts = serializePrompts(State.Prompts),
+			jumps = serializeJumps(State.Jumps),
+		}
+	end
+	return HttpService:JSONEncode(payload)
+end
+
+function ConfigManager:ExportShareCode(includeRoute)
+	local shouldIncludeRoute = (includeRoute ~= false) and (#State.Frames > 0)
+	local meta = buildMetaObject()
+	if shouldIncludeRoute then
+		local code, origBytes = ShareCodec:EncodeFull(meta, State.Frames, State.Prompts, State.Jumps)
+		return code, true, origBytes
+	end
+	local code, origBytes = ShareCodec:EncodeConfigOnly(meta)
+	return code, false, origBytes
+end
+
+local function applyDecodedBundle(bundle)
+	applyConfig(bundle.config, tonumber(bundle.version))
+	if type(bundle.activeSlot) == "string" and bundle.activeSlot ~= "" then
+		State.ActiveSlot = bundle.activeSlot
+	end
+
+	local loadedRoute = false
+	local frameCount = 0
+	if not bundle.isConfigOnly and type(bundle.route) == "table" and #bundle.route.frames > 0 then
+		State.Frames = bundle.route.frames
+		State.Prompts = bundle.route.prompts or {}
+		State.Jumps = bundle.route.jumps or {}
+		frameCount = #State.Frames
+		loadedRoute = true
+		if type(bundle.name) == "string" then State.RouteName = bundle.name end
+		if type(bundle.author) == "string" then State.RouteAuthor = bundle.author end
+	end
+
+	return {
+		loadedRoute = loadedRoute,
+		isConfigOnly = (not loadedRoute),
+		frameCount = frameCount,
+		name = tostring(bundle.name or ""),
+		author = tostring(bundle.author or ""),
+	}
+end
+
+function ConfigManager:ImportAny(rawInput)
+	if type(rawInput) ~= "string" then return false, "empty" end
+	local s = trimStr(rawInput)
+	if s == "" then return false, "empty" end
+
+	-- 1) Компактный код AERO5C / AERO5R / AERO5Z
+	local decoded, err = ShareCodec:Decode(s)
+	if decoded then
+		local info = applyDecodedBundle(decoded)
+		return true, "ok", info
+	end
+	if err ~= "not_aero5" then
+		return false, err
+	end
+
+	-- 2) Сырой JSON (v3/v4/v5 или прямой файл маршрута)
+	local jsonCandidate = s:gsub("^```[%w]*%s*", ""):gsub("%s*```$", "")
+	local ok, data = pcall(function() return HttpService:JSONDecode(jsonCandidate) end)
+	if not ok or type(data) ~= "table" then
+		return false, "invalid_format"
+	end
+
+	local routeObj = nil
+	local isConfigOnly = true
+	if type(data.route) == "table" then
+		routeObj = decodeRouteTable(data.route)
+		isConfigOnly = not (routeObj and #routeObj.frames > 0)
+	elseif type(data.frames) == "table" then
+		-- Прямой файл слота { frames, prompts, jumps }
+		routeObj = decodeRouteTable(data)
+		isConfigOnly = not (routeObj and #routeObj.frames > 0)
+	end
+
+	local info = applyDecodedBundle({
+		isConfigOnly = isConfigOnly,
+		version = tonumber(data.version) or tonumber(data.v),
+		name = type(data.name) == "string" and data.name or (routeObj and routeObj.name or ""),
+		author = type(data.author) == "string" and data.author or (routeObj and routeObj.author or ""),
+		activeSlot = data.activeSlot,
+		config = data.config,
+		route = routeObj,
+	})
+	return true, "ok", info
+end
+
+function ConfigManager:ImportJSON(rawJson)
+	return self:ImportAny(rawJson)
+end
+
+-- Нормализация популярных веб-ссылок (Pastebin / GitHub / Gist) в raw URL
+local function normalizeShareUrl(rawUrl)
+	local u = trimStr(rawUrl)
+	if not u:match("^https?://") then return nil, "not_url" end
+
+	-- pastebin.com/AbCdEf -> pastebin.com/raw/AbCdEf
+	local pbId = u:match("^https?://pastebin%.com/([%w]+)$")
+	if pbId and pbId:lower() ~= "raw" then
+		return "https://pastebin.com/raw/" .. pbId
+	end
+
+	-- github.com/user/repo/blob/branch/path -> raw.githubusercontent.com/...
+	local ghUser, ghRepo, ghRest = u:match("^https?://github%.com/([^/]+)/([^/]+)/blob/(.+)$")
+	if ghUser and ghRepo and ghRest then
+		return string.format("https://raw.githubusercontent.com/%s/%s/%s", ghUser, ghRepo, ghRest)
+	end
+
+	-- gist.github.com/user/id -> gist.githubusercontent.com/user/id/raw
+	local gUser, gId = u:match("^https?://gist%.github%.com/([^/]+)/([%x]+)$")
+	if gUser and gId then
+		return string.format("https://gist.githubusercontent.com/%s/%s/raw", gUser, gId)
+	end
+
+	return u
+end
+
+local function httpGetText(url)
+	local reqFn = nil
+	if typeof(request) == "function" then
+		reqFn = request
+	elseif typeof(http_request) == "function" then
+		reqFn = http_request
+	elseif typeof(syn) == "table" and typeof(syn.request) == "function" then
+		reqFn = syn.request
+	elseif typeof(http) == "table" and typeof(http.request) == "function" then
+		reqFn = http.request
+	end
+
+	if reqFn then
+		local ok, res = pcall(reqFn, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" then
+			local status = tonumber(res.StatusCode or res.Status) or 200
+			if status >= 400 then
+				return nil, "HTTP " .. tostring(status)
+			end
+			local body = res.Body or res.body
+			if type(body) == "string" and #body > 0 then
+				if #body > MAX_PAYLOAD_BYTES then return nil, "file_too_large" end
+				return body, nil
+			end
+		end
+	end
+
+	local okGet, body = pcall(function()
+		return game:HttpGet(url, true)
+	end)
+	if okGet and type(body) == "string" and #body > 0 then
+		if #body > MAX_PAYLOAD_BYTES then return nil, "file_too_large" end
+		return body, nil
+	end
+	return nil, "http_failed"
+end
+
+function ConfigManager:SaveShared()
+	local encoded = self:ExportJSON(true)
+	State.SavedRoutes["_SHARED_CFG"] = encoded
+	if HasFileAPI then
+		pcall(writefile, self.FileName, encoded)
+	end
+	return encoded
+end
+
+function ConfigManager:LoadShared()
+	if HasFileAPI then
+		local exists = false
+		pcall(function() exists = isfile(self.FileName) end)
+		if exists then
+			local ok, raw = pcall(readfile, self.FileName)
+			if ok and raw then
+				return self:ImportAny(raw)
+			end
+		end
+	end
+	local cached = State.SavedRoutes["_SHARED_CFG"]
+	if cached then
+		return self:ImportAny(cached)
+	end
+	return false, "not_found"
+end
+
+function ConfigManager:SaveShareFile(formatExt, includeRoute)
+	if not HasFileAPI then
+		return false, "no_file_api"
+	end
+	local safeName = sanitizeFileName(State.RouteName ~= "" and State.RouteName or State.ActiveSlot)
+	local content, sizeLabel
+	local ext = (formatExt == "json") and ".json" or ".txt"
+	if formatExt == "json" then
+		content = self:ExportJSON(includeRoute)
+		sizeLabel = formatBytes(#content)
+	else
+		local code = self:ExportShareCode(includeRoute)
+		content = code
+		State.LastSharedCode = code
+		sizeLabel = formatBytes(#code)
+	end
+
+	local flatPath = SHARED_FLAT_PREFIX .. safeName .. ext
+	local path = flatPath
+	if ensureSharedFolder() then
+		path = SHARED_FOLDER .. "/" .. safeName .. ext
+	end
+
+	local ok = pcall(writefile, path, content)
+	if not ok and path ~= flatPath then
+		path = flatPath
+		ok = pcall(writefile, path, content)
+	end
+	if not ok then return false, "write_failed" end
+	return true, path, sizeLabel
+end
+
+function ConfigManager:ScanSharedFiles()
+	local found = {}
+	if not HasListFilesAPI then return found end
+
+	local seen = {}
+	local function addFromDir(dir, prefixFilter)
+		local ok, list = pcall(listfiles, dir)
+		if not ok or type(list) ~= "table" then return end
+		for _, item in ipairs(list) do
+			if type(item) == "string" then
+				local base = getBaseFileName(item)
+				local lower = base:lower()
+				local validExt = lower:sub(-4) == ".txt" or lower:sub(-5) == ".json"
+				local matchesPrefix = (not prefixFilter) or base:sub(1, #prefixFilter) == prefixFilter
+				if validExt and matchesPrefix and not seen[item] then
+					seen[item] = true
+					found[#found + 1] = item
+				end
+			end
+		end
+	end
+
+	if HasFolderAPI then
+		local okExists, exists = pcall(isfolder, SHARED_FOLDER)
+		if okExists and exists then
+			addFromDir(SHARED_FOLDER, nil)
+		end
+	end
+	addFromDir("", SHARED_FLAT_PREFIX)
+	addFromDir(".", SHARED_FLAT_PREFIX)
+
+	table.sort(found, function(a, b)
+		return getBaseFileName(a):lower() < getBaseFileName(b):lower()
+	end)
+	State.SharedFiles = found
+	if State.SharedFileIdx > #found then
+		State.SharedFileIdx = math.max(1, #found)
+	end
+	return found
+end
+
+function ConfigManager:LoadShareFile(path)
+	if not HasFileAPI or type(path) ~= "string" or path == "" then
+		return false, "no_file_api"
+	end
+	local exists = false
+	pcall(function() exists = isfile(path) end)
+	if not exists then return false, "not_found" end
+	local ok, raw = pcall(readfile, path)
+	if not ok or type(raw) ~= "string" or raw == "" then
+		return false, "read_failed"
+	end
+	return self:ImportAny(raw)
+end
+
+-- =====================================================================
+-- Запись и воспроизведение движения, прыжков и промптов (v4 precision)
+-- =====================================================================
+local function recordFrameNow(elapsed)
+	local root = getRoot()
+	if not root then return false end
+	local hum = getHumanoid()
+	local stateName = "Running"
+	if hum then
+		stateName = hum:GetState().Name
+	end
+	local vel = clampVelocity(root.AssemblyLinearVelocity, 220)
+	table.insert(State.Frames, {
+		t = elapsed,
+		cf = root.CFrame,
+		vel = vel,
+		state = stateName,
+	})
+
+	if State.LastJumpIdx and (elapsed - State.LastJumpTime) <= 0.12 then
+		local j = State.Jumps[State.LastJumpIdx]
+		if j and vel.Y > j.yVel then
+			j.yVel = vel.Y
+		end
+	end
+	return true
+end
+
+local function recordPromptEvent(prompt)
+	if not State.Recording then return false end
+	local root = getRoot()
+	local pos = getPromptPosition(prompt) or (root and root.Position or Vector3.zero)
+	local name = prompt and prompt.Name or ""
+	local t = os.clock() - State.StartTime
+
+	-- Анти-дубликат (InputBegan + PromptTriggered могут сработать оба)
+	for i = #State.Prompts, math.max(1, #State.Prompts - 4), -1 do
+		local prev = State.Prompts[i]
+		if (t - prev.t) <= Config.PromptDedupeWindow then
+			if (prompt and prev.object == prompt)
+				or (prev.name == name and (prev.pos - pos).Magnitude < 1.5) then
+				return false
+			end
+		end
+	end
+
+	table.insert(State.Prompts, {
+		t = t,
+		pos = pos,
+		name = name,
+		object = prompt,
+	})
+	return true
+end
+
+local function recordJumpEvent(hum)
+	if not State.Recording then return false end
+	local root = getRoot()
+	local curY = root and root.AssemblyLinearVelocity.Y or 0
+	local baseJumpVel = getHumanoidJumpVelocity(hum or getHumanoid())
+	local t = os.clock() - State.StartTime
+	local last = State.Jumps[#State.Jumps]
+	if last and (t - last.t) < Config.JumpCooldown then return false end
+	table.insert(State.Jumps, {
+		t = t,
+		yVel = math.max(curY, baseJumpVel, 35),
+		pos = root and root.Position or nil,
+	})
+	State.LastJumpIdx = #State.Jumps
+	State.LastJumpTime = t
+	return true
+end
+
+local function safeTriggerJump(hum, root, jumpEntry)
+	if not hum then return end
+	pcall(function()
+		hum.Jump = true
+		hum:ChangeState(Enum.HumanoidStateType.Jumping)
+	end)
+	if Config.EnforceJumpVelocity and root then
+		local v = root.AssemblyLinearVelocity
+		local targetY = math.max(getHumanoidJumpVelocity(hum), (jumpEntry and jumpEntry.yVel) or 50)
+		if v.Y < targetY * 0.9 then
+			root.AssemblyLinearVelocity = Vector3.new(v.X, targetY, v.Z)
+		end
+	end
+end
+
+local function findBestPromptNear(pos, preferredName)
+	local best, bestDist = nil, Config.PromptSearchRadius
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			local pPos = getPromptPosition(desc)
+			if pPos then
+				local dist = (pPos - pos).Magnitude
+				if dist <= bestDist then
+					if preferredName ~= "" and desc.Name == preferredName then
+						return desc
+					end
+					bestDist = dist
+					best = desc
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function safeFirePrompt(entry)
+	local prompt = entry.object
+	if not (prompt and prompt:IsDescendantOf(workspace) and prompt:IsA("ProximityPrompt")) then
+		prompt = findBestPromptNear(entry.pos, entry.name)
+	end
+	if prompt and typeof(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt)
+	end
+end
+
+local function sampleFrame(frames, elapsed)
+	local count = #frames
+	if count == 0 then return nil, Vector3.zero, "Running" end
+	if elapsed <= frames[1].t then
+		return frames[1].cf, frames[1].vel or Vector3.zero, frames[1].state or "Running"
+	end
+	if elapsed >= frames[count].t then
+		return frames[count].cf, frames[count].vel or Vector3.zero, frames[count].state or "Running"
+	end
+
+	local lo, hi = 1, count
+	while lo + 1 < hi do
+		local mid = (lo + hi) // 2
+		if frames[mid].t <= elapsed then
+			lo = mid
+		else
+			hi = mid
+		end
+	end
+
+	local a = frames[lo]
+	local b = frames[hi]
+	local span = math.max(b.t - a.t, 1e-6)
+	local alpha = math.clamp((elapsed - a.t) / span, 0, 1)
+
+	local cf = a.cf:Lerp(b.cf, alpha)
+	local vel
+	if a.vel and b.vel then
+		vel = a.vel:Lerp(b.vel, alpha)
+	else
+		vel = clampVelocity((b.cf.Position - a.cf.Position) / span, 220)
+	end
+	local state = (alpha < 0.5) and (a.state or "Running") or (b.state or "Running")
+	return cf, vel, state
+end
+
+local function syncHumanoidAnimState(hum, stateName)
+	if not hum then return end
+	local cur = hum:GetState()
+	if stateName == "Jumping" then
+		if cur ~= Enum.HumanoidStateType.Jumping then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+		end
+	elseif stateName == "Freefall" then
+		if cur ~= Enum.HumanoidStateType.Freefall and cur ~= Enum.HumanoidStateType.Jumping then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Freefall) end)
+		end
+	elseif stateName == "Landed" then
+		if cur == Enum.HumanoidStateType.Freefall then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Landed) end)
+		end
+	elseif stateName == "Climbing" then
+		if cur ~= Enum.HumanoidStateType.Climbing then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Climbing) end)
+		end
+	elseif stateName == "Swimming" then
+		if cur ~= Enum.HumanoidStateType.Swimming then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Swimming) end)
+		end
+	elseif stateName == "Running" or stateName == "RunningNoPhysics" then
+		if cur == Enum.HumanoidStateType.Freefall then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+		end
+	end
+end
+
+local function makeDraggable(target, handle)
+	local dragging = false
+	local dragInput = nil
+	local dragStart = nil
+	local startPos = nil
+
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = target.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+
+	handle.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if input == dragInput and dragging and dragStart and startPos then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
+local function waitPlaybackStep(mode)
+	if mode == "MoveTo" then
+		RunService.Stepped:Wait()
+	else
+		RunService.Heartbeat:Wait()
+	end
+end
+
+local function nextMoveMode(currentMode)
+	if currentMode == "Exact" then
+		return "Lerp"
+	elseif currentMode == "Lerp" then
+		return "MoveTo"
+	else
+		return "Exact"
+	end
+end
+
+local function formatImportError(err)
+	local map = {
+		empty = "Empty input",
+		crc_mismatch = "Corrupted code (CRC)",
+		truncated_code = "Code is cut off",
+		bad_base64_length = "Invalid code length",
+		bad_base64_char = "Bad characters in code",
+		payload_too_large = "Payload too large (>2 MB)",
+		lzss_size_limit = "Decompressed size too big",
+		truncated_lzss = "Corrupted compressed data",
+		truncated_lzss_match = "Corrupted compressed data",
+		truncated_lzss_lit = "Corrupted compressed data",
+		bad_lzss_offset = "Corrupted compressed data",
+		lzss_length_mismatch = "Corrupted compressed data",
+		unsupported_bin_version = "Newer format version",
+		invalid_format = "Unrecognized code / JSON",
+		invalid_config_json = "Invalid config JSON",
+		http_failed = "URL load failed (no HTTP?)",
+		file_too_large = "File too large (>2 MB)",
+		not_found = "File not found",
+		read_failed = "Cannot read file",
+		write_failed = "Cannot write file",
+		no_file_api = "No file API in executor",
+	}
+	return map[err] or tostring(err or "error")
+end
+
+-- =====================================================================
+-- UI: основная панель + компактная кнопка скрытия + окно Share Hub
+-- =====================================================================
+local function buildUI()
+	local pg = getPlayerGui()
+	if not pg then
+		warn("[AeroRouteUI] PlayerGui not found")
+		return function() end, nil, nil, function() end
+	end
+
+	local old = pg:FindFirstChild("AeroRouteUI")
+	if old then
+		old:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "AeroRouteUI"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 9999
+	gui.Enabled = true
+	gui.Parent = pg
+
+	-- Компактный ярлык для быстрого скрытия/показа (удобно на телефоне)
+	local miniPill = Instance.new("TextButton")
+	miniPill.Name = "MiniPill"
+	miniPill.Size = UDim2.fromOffset(78, 28)
+	miniPill.Position = UDim2.fromOffset(20, 120)
+	miniPill.BackgroundColor3 = Color3.fromRGB(22, 26, 36)
+	miniPill.Text = "Aero v5"
+	miniPill.TextColor3 = Color3.fromRGB(220, 232, 255)
+	miniPill.Font = Enum.Font.GothamBold
+	miniPill.TextSize = 11
+	miniPill.BorderSizePixel = 0
+	miniPill.Visible = false
+	miniPill.Parent = gui
+	local pillCorner = Instance.new("UICorner")
+	pillCorner.CornerRadius = UDim.new(0, 14)
+	pillCorner.Parent = miniPill
+	local pillStroke = Instance.new("UIStroke")
+	pillStroke.Color = Color3.fromRGB(65, 85, 130)
+	pillStroke.Thickness = 1
+	pillStroke.Parent = miniPill
+	makeDraggable(miniPill, miniPill)
+
+	local frame = Instance.new("Frame")
+	frame.Name = "Main"
+	frame.Size = UDim2.fromOffset(250, 250)
+	frame.Position = UDim2.fromOffset(20, 120)
+	frame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.Visible = true
+	frame.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = frame
+
+	local mainStroke = Instance.new("UIStroke")
+	mainStroke.Color = Color3.fromRGB(45, 52, 68)
+	mainStroke.Thickness = 1
+	mainStroke.Parent = frame
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -46, 0, 28)
+	title.Position = UDim2.fromOffset(10, 4)
+	title.BackgroundTransparency = 1
+	title.Active = true
+	title.Text = "AeroRoute Recorder v5"
+	title.TextColor3 = Color3.fromRGB(235, 240, 250)
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 13
+	title.Parent = frame
+
+	makeDraggable(frame, title)
+
+	local minBtn = Instance.new("TextButton")
+	minBtn.Size = UDim2.fromOffset(24, 22)
+	minBtn.Position = UDim2.new(1, -32, 0, 6)
+	minBtn.BackgroundColor3 = Color3.fromRGB(36, 42, 54)
+	minBtn.Text = "-"
+	minBtn.TextColor3 = Color3.fromRGB(210, 220, 238)
+	minBtn.Font = Enum.Font.GothamBold
+	minBtn.TextSize = 14
+	minBtn.BorderSizePixel = 0
+	minBtn.Parent = frame
+	local minCorner = Instance.new("UICorner")
+	minCorner.CornerRadius = UDim.new(0, 5)
+	minCorner.Parent = minBtn
+
+	local status = Instance.new("TextLabel")
+	status.Size = UDim2.new(1, -20, 0, 18)
+	status.Position = UDim2.fromOffset(10, 30)
+	status.BackgroundTransparency = 1
+	status.Text = "IDLE | 0f | 0p | 0j"
+	status.TextColor3 = Color3.fromRGB(155, 165, 185)
+	status.TextXAlignment = Enum.TextXAlignment.Left
+	status.TextTruncate = Enum.TextTruncate.AtEnd
+	status.Font = Enum.Font.Gotham
+	status.TextSize = 11
+	status.Parent = frame
+
+	local function makeBtn(parent, text, x, y, w, h, color)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(w, h or 30)
+		b.Position = UDim2.fromOffset(x, y)
+		b.BackgroundColor3 = color
+		b.Text = text
+		b.TextColor3 = Color3.fromRGB(255, 255, 255)
+		b.Font = Enum.Font.GothamMedium
+		b.TextSize = 12
+		b.BorderSizePixel = 0
+		b.Parent = parent
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 6)
+		c.Parent = b
+		return b
+	end
+
+	local function makeBox(parent, placeholder, x, y, w, h, multiLine)
+		local tb = Instance.new("TextBox")
+		tb.Size = UDim2.fromOffset(w, h)
+		tb.Position = UDim2.fromOffset(x, y)
+		tb.BackgroundColor3 = Color3.fromRGB(12, 14, 19)
+		tb.TextColor3 = Color3.fromRGB(230, 236, 248)
+		tb.PlaceholderColor3 = Color3.fromRGB(105, 115, 138)
+		tb.PlaceholderText = placeholder
+		tb.Text = ""
+		tb.ClearTextOnFocus = false
+		tb.MultiLine = multiLine == true
+		tb.TextWrapped = multiLine == true
+		tb.Font = Enum.Font.Gotham
+		tb.TextSize = 11
+		tb.TextXAlignment = Enum.TextXAlignment.Left
+		tb.TextYAlignment = multiLine and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center
+		tb.BorderSizePixel = 0
+		tb.ClipsDescendants = true
+		tb.Parent = parent
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 5)
+		c.Parent = tb
+		local st = Instance.new("UIStroke")
+		st.Color = Color3.fromRGB(48, 56, 74)
+		st.Thickness = 1
+		st.Parent = tb
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 6)
+		pad.PaddingRight = UDim.new(0, 6)
+		if multiLine then
+			pad.PaddingTop = UDim.new(0, 5)
+			pad.PaddingBottom = UDim.new(0, 5)
+		end
+		pad.Parent = tb
+		return tb
+	end
+
+	local recBtn = makeBtn(frame, "Record", 10, 56, 110, 30, Color3.fromRGB(185, 55, 65))
+	local playBtn = makeBtn(frame, "Play", 130, 56, 110, 30, Color3.fromRGB(45, 135, 95))
+	local saveBtn = makeBtn(frame, "Save Slot", 10, 94, 110, 30, Color3.fromRGB(55, 75, 115))
+	local loadBtn = makeBtn(frame, "Load Slot", 130, 94, 110, 30, Color3.fromRGB(55, 75, 115))
+	local loopBtn = makeBtn(frame, "Loop: OFF", 10, 132, 110, 30, Color3.fromRGB(40, 44, 54))
+	local clearBtn = makeBtn(frame, "Clear", 130, 132, 110, 30, Color3.fromRGB(40, 44, 54))
+	local modeBtn = makeBtn(frame, "Mode: " .. Config.MoveMode, 10, 170, 230, 30, Color3.fromRGB(65, 60, 95))
+	local copyCodeBtn = makeBtn(frame, "Copy Code", 10, 208, 110, 30, Color3.fromRGB(45, 105, 135))
+	local shareHubBtn = makeBtn(frame, "Share / Load", 130, 208, 110, 30, Color3.fromRGB(82, 74, 128))
+
+	-- =================================================================
+	-- Окно Share & Import Hub (код / JSON / файл / ссылка URL)
+	-- =================================================================
+	local shareFrame = Instance.new("Frame")
+	shareFrame.Name = "ShareHub"
+	shareFrame.Size = UDim2.fromOffset(280, 296)
+	local startX, startY = 282, 74
+	local cam = workspace.CurrentCamera
+	if cam then
+		local vp = cam.ViewportSize
+		if startX + 280 > vp.X - 8 then
+			startX = math.max(10, math.floor((vp.X - 280) / 2))
+		end
+		if startY + 296 > vp.Y - 8 then
+			startY = math.max(10, math.floor((vp.Y - 296) / 2))
+		end
+	end
+	shareFrame.Position = UDim2.fromOffset(startX, startY)
+	shareFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+	shareFrame.BorderSizePixel = 0
+	shareFrame.Active = true
+	shareFrame.Visible = false
+	shareFrame.ZIndex = 10
+	shareFrame.Parent = gui
+
+	local sfCorner = Instance.new("UICorner")
+	sfCorner.CornerRadius = UDim.new(0, 8)
+	sfCorner.Parent = shareFrame
+	local sfStroke = Instance.new("UIStroke")
+	sfStroke.Color = Color3.fromRGB(70, 92, 135)
+	sfStroke.Thickness = 1
+	sfStroke.Parent = shareFrame
+
+	local sTitle = Instance.new("TextLabel")
+	sTitle.Size = UDim2.new(1, -46, 0, 26)
+	sTitle.Position = UDim2.fromOffset(10, 4)
+	sTitle.BackgroundTransparency = 1
+	sTitle.Active = true
+	sTitle.Text = "Share & Import Hub"
+	sTitle.TextColor3 = Color3.fromRGB(235, 240, 250)
+	sTitle.TextXAlignment = Enum.TextXAlignment.Left
+	sTitle.Font = Enum.Font.GothamBold
+	sTitle.TextSize = 13
+	sTitle.Parent = shareFrame
+
+	makeDraggable(shareFrame, sTitle)
+
+	local sCloseBtn = makeBtn(shareFrame, "x", 248, 5, 24, 22, Color3.fromRGB(52, 42, 54))
+	sCloseBtn.TextSize = 13
+
+	local sStatus = Instance.new("TextLabel")
+	sStatus.Size = UDim2.new(1, -20, 0, 16)
+	sStatus.Position = UDim2.fromOffset(10, 30)
+	sStatus.BackgroundTransparency = 1
+	sStatus.Text = "Ready | share code, file or URL"
+	sStatus.TextColor3 = Color3.fromRGB(145, 190, 230)
+	sStatus.TextXAlignment = Enum.TextXAlignment.Left
+	sStatus.TextTruncate = Enum.TextTruncate.AtEnd
+	sStatus.Font = Enum.Font.Gotham
+	sStatus.TextSize = 10
+	sStatus.Parent = shareFrame
+
+	local nameBox = makeBox(shareFrame, "Route name", 10, 50, 128, 26, false)
+	local authorBox = makeBox(shareFrame, "Author (opt)", 144, 50, 126, 26, false)
+
+	local scopeBtn = makeBtn(shareFrame, "Share: Full (CFG + Route)", 10, 82, 260, 26, Color3.fromRGB(50, 56, 76))
+	scopeBtn.TextSize = 11
+
+	local sCopyBtn = makeBtn(shareFrame, "Copy Code", 10, 114, 84, 28, Color3.fromRGB(45, 105, 135))
+	sCopyBtn.TextSize = 11
+	local sSaveTxtBtn = makeBtn(shareFrame, "Save .txt", 98, 114, 84, 28, Color3.fromRGB(55, 85, 115))
+	sSaveTxtBtn.TextSize = 11
+	local sSaveJsonBtn = makeBtn(shareFrame, "Save .json", 186, 114, 84, 28, Color3.fromRGB(55, 75, 105))
+	sSaveJsonBtn.TextSize = 11
+
+	local codeBox = makeBox(shareFrame, "Paste AERO5 code, JSON or https:// raw link...", 10, 148, 260, 58, true)
+
+	local sPasteBtn = makeBtn(shareFrame, "Paste & Load", 10, 212, 94, 28, Color3.fromRGB(45, 135, 95))
+	sPasteBtn.TextSize = 11
+	local sLoadBoxBtn = makeBtn(shareFrame, "Load Box", 108, 212, 82, 28, Color3.fromRGB(70, 95, 135))
+	sLoadBoxBtn.TextSize = 11
+	local sClearBoxBtn = makeBtn(shareFrame, "Clear", 194, 212, 76, 28, Color3.fromRGB(45, 48, 60))
+	sClearBoxBtn.TextSize = 11
+
+	-- Полоска выбора расшаренных файлов из папки AeroRoute_Shared/
+	local fPrevBtn = makeBtn(shareFrame, "<", 10, 246, 26, 24, Color3.fromRGB(42, 48, 64))
+	fPrevBtn.TextSize = 12
+	local fLabel = Instance.new("TextLabel")
+	fLabel.Size = UDim2.fromOffset(142, 24)
+	fLabel.Position = UDim2.fromOffset(40, 246)
+	fLabel.BackgroundColor3 = Color3.fromRGB(13, 16, 22)
+	fLabel.Text = "Files: tap scan"
+	fLabel.TextColor3 = Color3.fromRGB(185, 198, 220)
+	fLabel.TextXAlignment = Enum.TextXAlignment.Center
+	fLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	fLabel.Font = Enum.Font.Gotham
+	fLabel.TextSize = 10
+	fLabel.BorderSizePixel = 0
+	fLabel.Parent = shareFrame
+	local flCorner = Instance.new("UICorner")
+	flCorner.CornerRadius = UDim.new(0, 5)
+	flCorner.Parent = fLabel
+	local fNextBtn = makeBtn(shareFrame, ">", 186, 246, 26, 24, Color3.fromRGB(42, 48, 64))
+	fNextBtn.TextSize = 12
+	local fLoadBtn = makeBtn(shareFrame, "Load", 216, 246, 54, 24, Color3.fromRGB(62, 92, 128))
+	fLoadBtn.TextSize = 11
+
+	local sHint = Instance.new("TextLabel")
+	sHint.Size = UDim2.new(1, -20, 0, 16)
+	sHint.Position = UDim2.fromOffset(10, 275)
+	sHint.BackgroundTransparency = 1
+	sHint.Text = "Supports AERO5, v3/v4 JSON, Pastebin/GitHub raw URL"
+	sHint.TextColor3 = Color3.fromRGB(110, 122, 146)
+	sHint.TextXAlignment = Enum.TextXAlignment.Center
+	sHint.Font = Enum.Font.Gotham
+	sHint.TextSize = 9
+	sHint.Parent = shareFrame
+
+	-- =================================================================
+	-- Вспомогательные функции синхронизации UI
+	-- =================================================================
+	local function setShareStatus(text, isErr)
+		sStatus.Text = text
+		sStatus.TextColor3 = isErr and Color3.fromRGB(240, 120, 120) or Color3.fromRGB(145, 205, 235)
+	end
+
+	local function showToast(text, duration)
+		State.ToastText = text
+		State.ToastUntil = os.clock() + (duration or 3.0)
+		status.Text = text
+	end
+
+	local function refreshStatus()
+		if State.Recording then
+			status.Text = string.format("REC | %df | %dp | %dj", #State.Frames, #State.Prompts, #State.Jumps)
+		elseif State.Playing then
+			status.Text = string.format(
+				"PLAY %d%% | err %.2f | %s",
+				math.floor(State.LastProgress * 100 + 0.5),
+				State.LastDrift,
+				Config.MoveMode
+			)
+		elseif State.ToastText and os.clock() < State.ToastUntil then
+			status.Text = State.ToastText
+		else
+			State.ToastText = nil
+			local tag = (State.RouteName ~= "") and (" | " .. State.RouteName) or ""
+			status.Text = string.format("IDLE | %df | %dp | %dj%s", #State.Frames, #State.Prompts, #State.Jumps, tag)
+		end
+	end
+
+	local function syncMetaInputs()
+		nameBox.Text = State.RouteName or ""
+		authorBox.Text = State.RouteAuthor or ""
+		modeBtn.Text = "Mode: " .. Config.MoveMode
+		loopBtn.Text = Config.LoopPlayback and "Loop: ON" or "Loop: OFF"
+		scopeBtn.Text = State.ShareIncludeRoute and "Share: Full (CFG + Route)" or "Share: CFG Only"
+	end
+
+	local function refreshFileBrowser(rescan)
+		if not HasListFilesAPI then
+			fLabel.Text = "No listfiles API"
+			return
+		end
+		if rescan then
+			ConfigManager:ScanSharedFiles()
+		end
+		local count = #State.SharedFiles
+		if count == 0 then
+			fLabel.Text = "No shared files"
+			return
+		end
+		State.SharedFileIdx = math.clamp(State.SharedFileIdx, 1, count)
+		local name = getBaseFileName(State.SharedFiles[State.SharedFileIdx])
+		fLabel.Text = string.format("%d/%d %s", State.SharedFileIdx, count, name)
+	end
+
+	local function pullMetaFromBoxes()
+		State.RouteName = utf8Truncate(trimStr(nameBox.Text), 96)
+		State.RouteAuthor = utf8Truncate(trimStr(authorBox.Text), 64)
+	end
+
+	nameBox.FocusLost:Connect(pullMetaFromBoxes)
+	authorBox.FocusLost:Connect(pullMetaFromBoxes)
+
+	local function stopAll(skipFinalSample)
+		local wasRec = State.Recording
+		local wasPlay = State.Playing
+		State.PlayToken += 1
+		State.Recording = false
+		State.Playing = false
+		State.LastJumpIdx = nil
+		recBtn.Text = "Record"
+		playBtn.Text = "Play"
+
+		if wasPlay then
+			local hum = getHumanoid()
+			if hum then
+				pcall(function() hum:Move(Vector3.zero, false) end)
+			end
+			setAutoRotateDisabled(nil, false)
+		end
+
+		if wasRec and not skipFinalSample and #State.Frames > 0 then
+			local finalElapsed = os.clock() - State.StartTime
+			if finalElapsed > State.Frames[#State.Frames].t then
+				recordFrameNow(finalElapsed)
+			end
+		end
+
+		if wasRec and Config.AutoSaveOnStop and #State.Frames > 0 then
+			persistSlot(State.ActiveSlot)
+			ConfigManager:SaveShared()
+		end
+		refreshStatus()
+	end
+
+	local function doCopyShareCode()
+		pullMetaFromBoxes()
+		ConfigManager:SaveShared()
+		local code, includesRoute, origBytes = ConfigManager:ExportShareCode(State.ShareIncludeRoute)
+		State.LastSharedCode = code
+
+		local copied = false
+		if typeof(setclipboard) == "function" then
+			local ok = pcall(setclipboard, code)
+			copied = ok
+		end
+
+		if #code <= TEXTBOX_SAFE_LIMIT then
+			codeBox.Text = code
+		else
+			codeBox.Text = code:sub(1, 140) .. "... [" .. formatBytes(#code) .. " - copied / use Save .txt]"
+		end
+
+		local kind = includesRoute and "Full" or "CFG"
+		local ratioStr = ""
+		if includesRoute and origBytes > 0 and #code > 0 then
+			ratioStr = string.format(" (%.1fx)", math.max(1, origBytes / #code))
+		end
+
+		if copied then
+			local msg = string.format("Copied %s %s%s", kind, formatBytes(#code), ratioStr)
+			setShareStatus(msg, false)
+			showToast(msg, 3.5)
+		else
+			local msg = string.format("Ready %s %s (select box or Save .txt)", kind, formatBytes(#code))
+			setShareStatus(msg, false)
+			showToast("Code ready in Share Hub", 3.5)
+			if #code > TEXTBOX_SAFE_LIMIT then
+				local okSave, savedPath = ConfigManager:SaveShareFile("txt", State.ShareIncludeRoute)
+				if okSave then
+					setShareStatus("No clipboard -> saved " .. getBaseFileName(savedPath), false)
+					refreshFileBrowser(true)
+				end
+			end
+		end
+	end
+
+	local function finishImportResult(ok, err, info)
+		if not ok then
+			local msg = formatImportError(err)
+			setShareStatus("Error: " .. msg, true)
+			showToast("Import error: " .. msg, 3.5)
+			return false
+		end
+
+		ConfigManager:SaveShared()
+		syncMetaInputs()
+
+		local titlePart = (info and info.name ~= "") and info.name or (info and info.isConfigOnly and "Settings" or "Route")
+		local authorPart = (info and info.author ~= "") and (" by " .. info.author) or ""
+		local detail = (info and info.loadedRoute)
+			and string.format(" (%df)", info.frameCount)
+			or " (CFG only)"
+		local msg = "Loaded: " .. titlePart .. authorPart .. detail
+		setShareStatus(msg, false)
+		showToast(msg, 4.0)
+		return true
+	end
+
+	local function doImportSmart(rawText)
+		local s = trimStr(rawText)
+		if s == "" then
+			setShareStatus("Input is empty", true)
+			return false
+		end
+
+		if s:match("^https?://") then
+			local normUrl = normalizeShareUrl(s)
+			setShareStatus("Loading URL...", false)
+			task.spawn(function()
+				local body, httpErr = httpGetText(normUrl)
+				if not body then
+					local msg = formatImportError(httpErr)
+					setShareStatus("URL error: " .. msg, true)
+					showToast("URL error: " .. msg, 3.5)
+					return
+				end
+				local ok, err, info = ConfigManager:ImportAny(body)
+				finishImportResult(ok, err, info)
+			end)
+			return true
+		end
+
+		local ok, err, info = ConfigManager:ImportAny(s)
+		return finishImportResult(ok, err, info)
+	end
+
+	-- Кнопка быстрого скрытия / показа
+	minBtn.MouseButton1Click:Connect(function()
+		miniPill.Position = frame.Position
+		frame.Visible = false
+		shareFrame.Visible = false
+		miniPill.Visible = true
+	end)
+
+	miniPill.MouseButton1Click:Connect(function()
+		frame.Position = miniPill.Position
+		miniPill.Visible = false
+		frame.Visible = true
+	end)
+
+	recBtn.MouseButton1Click:Connect(function()
+		if State.Recording then
+			stopAll()
+			return
+		end
+		stopAll(true)
+		State.ToastText = nil
+		State.Frames = {}
+		State.Prompts = {}
+		State.Jumps = {}
+		State.LastJumpIdx = nil
+		State.LastJumpTime = -999
+		State.StartTime = os.clock()
+		State.LastSample = State.StartTime
+		State.Recording = true
+		recBtn.Text = "Stop"
+		recordFrameNow(0)
+		refreshStatus()
+	end)
+
+	playBtn.MouseButton1Click:Connect(function()
+		if State.Playing then
+			stopAll()
+			return
+		end
+		if #State.Frames == 0 then
+			ConfigManager:LoadShared()
+			if #State.Frames == 0 then
+				loadSlot(State.ActiveSlot)
+			end
+			syncMetaInputs()
+		end
+		if #State.Frames == 0 then
+			showToast("No route recorded", 2.5)
+			return
+		end
+
+		stopAll(true)
+		State.ToastText = nil
+		State.Playing = true
+		State.LastDrift = 0
+		State.LastProgress = 0
+		local myToken = State.PlayToken
+		playBtn.Text = "Stop"
+		refreshStatus()
+
+		task.spawn(function()
+			repeat
+				local pIdx = 1
+				local jIdx = 1
+				local totalT = State.Frames[#State.Frames].t
+				local firstSnapDone = false
+				local firstStep = true
+				local elapsed = 0
+				local lastTick = os.clock()
+				local lastStatusUpdate = 0
+
+				while State.Playing and State.PlayToken == myToken and elapsed <= totalT do
+					local activeMode = Config.MoveMode
+					local now = os.clock()
+					local rawDt = now - lastTick
+					lastTick = now
+					local dt = math.clamp(rawDt, 1 / 240, Config.MaxStepDt)
+
+					if firstStep then
+						firstStep = false
+						elapsed = 0
+						dt = 1 / 60
+					else
+						elapsed += dt
+					end
+
+					local sampleT = math.min(elapsed, totalT)
+					local root = getRoot()
+					local hum = getHumanoid()
+					local targetCF, targetVel, animState = sampleFrame(State.Frames, sampleT)
+
+					if activeMode == "MoveTo" and hum and root and targetCF then
+						setAutoRotateDisabled(nil, false)
+
+						local dist = (root.Position - targetCF.Position).Magnitude
+						if Config.SnapInMoveTo and (not firstSnapDone or dist > Config.SnapDistanceThreshold) then
+							firstSnapDone = true
+							root.AssemblyAngularVelocity = Vector3.zero
+							root.AssemblyLinearVelocity = Vector3.zero
+							root.CFrame = targetCF
+							dist = 0
+						else
+							firstSnapDone = true
+						end
+						State.LastDrift = dist
+
+						while jIdx <= #State.Jumps and State.Jumps[jIdx].t <= sampleT do
+							local jEntry = State.Jumps[jIdx]
+							if (sampleT - jEntry.t) <= Config.JumpLateTolerance then
+								safeTriggerJump(hum, root, jEntry)
+							end
+							jIdx += 1
+						end
+
+						local lookT = math.min(sampleT + Config.MoveToLookahead, totalT)
+						local lookCF = sampleFrame(State.Frames, lookT) or targetCF
+
+						local flatCurrErr = Vector3.new(
+							targetCF.Position.X - root.Position.X,
+							0,
+							targetCF.Position.Z - root.Position.Z
+						)
+						local currErrDist = flatCurrErr.Magnitude
+						local targetHorizSpeed = Vector3.new(targetVel.X, 0, targetVel.Z).Magnitude
+
+						local aimPos = (currErrDist > Config.MoveToCatchupDist) and targetCF.Position or lookCF.Position
+						local toAim = Vector3.new(
+							aimPos.X - root.Position.X,
+							0,
+							aimPos.Z - root.Position.Z
+						)
+						local aimDist = toAim.Magnitude
+
+						if (targetHorizSpeed < 0.5 and currErrDist <= Config.MoveToStopDist) or aimDist <= Config.MoveToStopDist then
+							hum:Move(Vector3.zero, false)
+						else
+							local dir = toAim.Unit
+							if targetHorizSpeed < 2.0 and currErrDist < 0.8 then
+								local factor = math.clamp(currErrDist / 0.8, 0.15, 1)
+								dir = dir * factor
+							end
+							hum:Move(dir, false)
+						end
+					elseif root and targetCF then
+						setAutoRotateDisabled(hum, true)
+						local current = root.CFrame
+						local dist = (current.Position - targetCF.Position).Magnitude
+
+						if activeMode == "Exact" then
+							if not firstSnapDone then
+								firstSnapDone = true
+								root.AssemblyAngularVelocity = Vector3.zero
+								root.AssemblyLinearVelocity = Vector3.zero
+								root.CFrame = targetCF
+							else
+								root.AssemblyAngularVelocity = Vector3.zero
+								root.AssemblyLinearVelocity = targetVel
+								root.CFrame = targetCF
+							end
+							State.LastDrift = (root.Position - targetCF.Position).Magnitude
+						else
+							-- Режим Lerp: FPS-независимое сглаживание + компенсация по скорости
+							if not firstSnapDone or dist > Config.SnapDistanceThreshold then
+								firstSnapDone = true
+								root.AssemblyAngularVelocity = Vector3.zero
+								root.AssemblyLinearVelocity = Vector3.zero
+								root.CFrame = targetCF
+							else
+								local scale = math.clamp(dt * 60, 0.05, 6)
+								local posAlpha = 1 - math.pow(1 - Config.PositionLerp, scale)
+								local rotAlpha = 1 - math.pow(1 - Config.RotationLerp, scale)
+
+								local basePos = current.Position
+								if Config.UseVelocityFeedforward then
+									basePos = basePos + targetVel * dt
+								end
+
+								local smoothPos = basePos:Lerp(targetCF.Position, posAlpha)
+								local smoothRot = current.Rotation:Lerp(targetCF.Rotation, rotAlpha)
+
+								root.AssemblyAngularVelocity = Vector3.zero
+								root.AssemblyLinearVelocity = targetVel
+								root.CFrame = CFrame.new(smoothPos) * smoothRot
+							end
+							State.LastDrift = (root.Position - targetCF.Position).Magnitude
+						end
+						syncHumanoidAnimState(hum, animState)
+					end
+
+					while pIdx <= #State.Prompts and State.Prompts[pIdx].t <= sampleT do
+						safeFirePrompt(State.Prompts[pIdx])
+						pIdx += 1
+					end
+
+					State.LastProgress = (totalT > 0) and math.clamp(sampleT / totalT, 0, 1) or 1
+					if (now - lastStatusUpdate) >= 0.08 then
+						lastStatusUpdate = now
+						refreshStatus()
+					end
+
+					if elapsed >= totalT then
+						break
+					end
+					waitPlaybackStep(activeMode)
+				end
+
+				if State.Playing and State.PlayToken == myToken then
+					local root = getRoot()
+					local hum = getHumanoid()
+					local finalFrame = State.Frames[#State.Frames]
+					if finalFrame and root then
+						if Config.MoveMode == "MoveTo" then
+							if hum then
+								pcall(function() hum:Move(Vector3.zero, false) end)
+							end
+						else
+							root.AssemblyAngularVelocity = Vector3.zero
+							root.AssemblyLinearVelocity = Vector3.zero
+							root.CFrame = finalFrame.cf
+							State.LastDrift = 0
+						end
+					end
+					while pIdx <= #State.Prompts do
+						safeFirePrompt(State.Prompts[pIdx])
+						pIdx += 1
+					end
+					State.LastProgress = 1
+					refreshStatus()
+				end
+				if totalT <= 0 then
+					waitPlaybackStep(Config.MoveMode)
+				end
+			until not (State.Playing and State.PlayToken == myToken and Config.LoopPlayback)
+
+			if State.PlayToken == myToken then
+				stopAll(true)
+			end
+		end)
+	end)
+
+	saveBtn.MouseButton1Click:Connect(function()
+		pullMetaFromBoxes()
+		persistSlot(State.ActiveSlot)
+		ConfigManager:SaveShared()
+		showToast("Saved " .. State.ActiveSlot, 2.0)
+	end)
+
+	loadBtn.MouseButton1Click:Connect(function()
+		if not ConfigManager:LoadShared() then
+			loadSlot(State.ActiveSlot)
+		end
+		syncMetaInputs()
+		showToast("Loaded " .. State.ActiveSlot, 2.0)
+	end)
+
+	loopBtn.MouseButton1Click:Connect(function()
+		Config.LoopPlayback = not Config.LoopPlayback
+		loopBtn.Text = Config.LoopPlayback and "Loop: ON" or "Loop: OFF"
+	end)
+
+	clearBtn.MouseButton1Click:Connect(function()
+		stopAll(true)
+		State.Frames = {}
+		State.Prompts = {}
+		State.Jumps = {}
+		State.RouteName = ""
+		State.LastDrift = 0
+		State.LastProgress = 0
+		State.ToastText = nil
+		syncMetaInputs()
+		refreshStatus()
+	end)
+
+	modeBtn.MouseButton1Click:Connect(function()
+		Config.MoveMode = nextMoveMode(Config.MoveMode)
+		modeBtn.Text = "Mode: " .. Config.MoveMode
+		if Config.MoveMode == "MoveTo" then
+			setAutoRotateDisabled(nil, false)
+		end
+		refreshStatus()
+	end)
+
+	copyCodeBtn.MouseButton1Click:Connect(doCopyShareCode)
+
+	shareHubBtn.MouseButton1Click:Connect(function()
+		shareFrame.Visible = not shareFrame.Visible
+		if shareFrame.Visible then
+			syncMetaInputs()
+			refreshFileBrowser(true)
+		end
+	end)
+
+	-- События Share Hub
+	sCloseBtn.MouseButton1Click:Connect(function()
+		shareFrame.Visible = false
+	end)
+
+	scopeBtn.MouseButton1Click:Connect(function()
+		State.ShareIncludeRoute = not State.ShareIncludeRoute
+		scopeBtn.Text = State.ShareIncludeRoute and "Share: Full (CFG + Route)" or "Share: CFG Only"
+		setShareStatus(State.ShareIncludeRoute and "Export mode: Config + full route" or "Export mode: Settings only (tiny code)", false)
+	end)
+
+	sCopyBtn.MouseButton1Click:Connect(doCopyShareCode)
+
+	sSaveTxtBtn.MouseButton1Click:Connect(function()
+		pullMetaFromBoxes()
+		ConfigManager:SaveShared()
+		local ok, pathOrErr, sizeLabel = ConfigManager:SaveShareFile("txt", State.ShareIncludeRoute)
+		if ok then
+			setShareStatus("Saved " .. getBaseFileName(pathOrErr) .. " (" .. sizeLabel .. ")", false)
+			showToast("Saved .txt file", 2.5)
+			refreshFileBrowser(true)
+		else
+			setShareStatus("Error: " .. formatImportError(pathOrErr), true)
+		end
+	end)
+
+	sSaveJsonBtn.MouseButton1Click:Connect(function()
+		pullMetaFromBoxes()
+		ConfigManager:SaveShared()
+		local ok, pathOrErr, sizeLabel = ConfigManager:SaveShareFile("json", State.ShareIncludeRoute)
+		if ok then
+			setShareStatus("Saved " .. getBaseFileName(pathOrErr) .. " (" .. sizeLabel .. ")", false)
+			showToast("Saved .json file", 2.5)
+			refreshFileBrowser(true)
+		else
+			setShareStatus("Error: " .. formatImportError(pathOrErr), true)
+		end
+	end)
+
+	sPasteBtn.MouseButton1Click:Connect(function()
+		if typeof(getclipboard) ~= "function" then
+			setShareStatus("No clipboard API — paste into box above", true)
+			return
+		end
+		local okClip, raw = pcall(getclipboard)
+		if not okClip or type(raw) ~= "string" or trimStr(raw) == "" then
+			setShareStatus("Clipboard is empty", true)
+			return
+		end
+		if #raw <= TEXTBOX_SAFE_LIMIT then
+			codeBox.Text = raw
+		else
+			codeBox.Text = raw:sub(1, 140) .. "... [" .. formatBytes(#raw) .. "]"
+		end
+		doImportSmart(raw)
+	end)
+
+	sLoadBoxBtn.MouseButton1Click:Connect(function()
+		doImportSmart(codeBox.Text)
+	end)
+
+	sClearBoxBtn.MouseButton1Click:Connect(function()
+		codeBox.Text = ""
+		setShareStatus("Input cleared", false)
+	end)
+
+	fPrevBtn.MouseButton1Click:Connect(function()
+		if #State.SharedFiles == 0 then
+			refreshFileBrowser(true)
+			return
+		end
+		State.SharedFileIdx -= 1
+		if State.SharedFileIdx < 1 then State.SharedFileIdx = #State.SharedFiles end
+		refreshFileBrowser(false)
+	end)
+
+	fNextBtn.MouseButton1Click:Connect(function()
+		if #State.SharedFiles == 0 then
+			refreshFileBrowser(true)
+			return
+		end
+		State.SharedFileIdx += 1
+		if State.SharedFileIdx > #State.SharedFiles then State.SharedFileIdx = 1 end
+		refreshFileBrowser(false)
+	end)
+
+	fLoadBtn.MouseButton1Click:Connect(function()
+		if #State.SharedFiles == 0 then
+			refreshFileBrowser(true)
+			if #State.SharedFiles == 0 then
+				setShareStatus("No files in " .. SHARED_FOLDER, true)
+				return
+			end
+		end
+		local path = State.SharedFiles[State.SharedFileIdx]
+		local ok, err, info = ConfigManager:LoadShareFile(path)
+		finishImportResult(ok, err, info)
+	end)
+
+	return refreshStatus, modeBtn, loopBtn, syncMetaInputs
+end
+
+local refreshStatus, modeBtn, loopBtn, syncMetaInputs = buildUI()
+ConfigManager:LoadShared()
+if #State.Frames == 0 then
+	loadSlot(State.ActiveSlot)
+end
+if syncMetaInputs then
+	syncMetaInputs()
+else
+	if modeBtn then modeBtn.Text = "Mode: " .. Config.MoveMode end
+	if loopBtn then loopBtn.Text = Config.LoopPlayback and "Loop: ON" or "Loop: OFF" end
+end
+refreshStatus()
+
+local jumpConn
+local function bindCharacterJump(char)
+	if jumpConn then
+		jumpConn:Disconnect()
+		jumpConn = nil
+	end
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+	jumpConn = hum.StateChanged:Connect(function(_, newState)
+		if State.Recording and newState == Enum.HumanoidStateType.Jumping then
+			if recordJumpEvent(hum) then
+				refreshStatus()
+			end
+		end
+	end)
+end
+
+if player.Character then bindCharacterJump(player.Character) end
+player.CharacterAdded:Connect(bindCharacterJump)
+
+ProximityPromptService.PromptTriggered:Connect(function(prompt, who)
+	if who == player and State.Recording then
+		if recordPromptEvent(prompt) then
+			refreshStatus()
+		end
+	end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gp)
+	if gp or not State.Recording then return end
+	if UserInputService:GetFocusedTextBox() then return end
+	if input.KeyCode == Config.InteractKey then
+		local root = getRoot()
+		local pos = root and root.Position or Vector3.zero
+		local prompt = findBestPromptNear(pos, "")
+		-- Записываем через InputBegan только мгновенные промпты (удерживаемые придут через PromptTriggered)
+		if prompt and (prompt.HoldDuration or 0) <= 0.05 then
+			if recordPromptEvent(prompt) then
+				refreshStatus()
+			end
+		end
+	end
+end)
+
+RunService.Heartbeat:Connect(function()
+	if not State.Recording then return end
+	local now = os.clock()
+	local interval = Config.SampleInterval
+	if interval <= 0 then
+		interval = (Config.MaxSampleRateHz > 0) and (1 / Config.MaxSampleRateHz) or 0
+	end
+	local effectiveMin = math.max(0, interval - 0.0015)
+	if effectiveMin > 0 and (now - State.LastSample) < effectiveMin then return end
+	State.LastSample = now
+
+	local elapsed = now - State.StartTime
+	if recordFrameNow(elapsed) and (#State.Frames % 20) == 0 then
+		refreshStatus()
+	end
+end)
