@@ -1,0 +1,1222 @@
+-- LocalScript: Aero Route + ProximityPrompt + Exact Jump Recorder (v4 - Precision Movement)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+local SAVE_KEY = "AeroRouteSave_v4"
+local LEGACY_SAVE_KEY = "AeroRouteSave_v3"
+
+local Config = {
+	SampleInterval = 0,            -- 0 = писать каждый кадр физики (без пропусков на 60 FPS)
+	MaxSampleRateHz = 120,         -- лимит записи для 144/240 FPS экранов (компактный JSON)
+	PromptSearchRadius = 18,       -- макс. дистанция поиска ProximityPrompt
+	PromptDedupeWindow = 0.35,     -- анти-дубликат одного и того же промпта
+	AutoSaveOnStop = true,
+	LoopPlayback = false,
+	InteractKey = Enum.KeyCode.E,
+	MoveMode = "Exact",            -- "Exact" | "Lerp" | "MoveTo"
+	PositionLerp = 0.72,           -- базовый коэффициент позиции при 60 FPS (режим Lerp)
+	RotationLerp = 0.55,           -- базовый коэффициент поворота при 60 FPS (режим Lerp)
+	UseVelocityFeedforward = true, -- компенсация задержки по скорости в режиме Lerp
+	SnapDistanceThreshold = 6.0,   -- авто-снап при старте/респавне или сильном рассинхроне
+	SnapInMoveTo = false,          -- разрешить телепорт в MoveTo при отставании > SnapDistanceThreshold
+	MoveToLookahead = 0.14,        -- упреждение точки движения (сек) для MoveTo
+	MoveToCatchupDist = 1.25,      -- если отставание больше (studs) — тянуться к текущей точке
+	MoveToStopDist = 0.15,         -- зона полной остановки (без дерганья на месте)
+	MoveToRefresh = 0.10,          -- оставлено для совместимости со старыми конфигами
+	EnforceJumpVelocity = true,    -- доводить вертикальную скорость прыжка в MoveTo
+	JumpCooldown = 0.35,           -- анти-дребезг записи прыжков
+	JumpLateTolerance = 0.25,      -- пропуск слишком старых прыжков после лага
+	MaxStepDt = 0.10,              -- защита от пролета точек при фризе
+}
+
+local State = {
+	Recording = false,
+	Playing = false,
+	PlayToken = 0,
+	StartTime = 0,
+	LastSample = 0,
+	LastJumpIdx = nil,
+	LastJumpTime = -999,
+	Frames = {},        -- { t, cf, vel, state }
+	Prompts = {},       -- { t, pos, name, object }
+	Jumps = {},         -- { t, yVel, pos }
+	SavedRoutes = {},   -- [slotName] = { frames, prompts, jumps }
+	ActiveSlot = "Slot1",
+	LastDrift = 0,
+	LastProgress = 0,
+}
+
+local savedHum = nil
+local savedAutoRotate = nil
+
+local HasFileAPI = (typeof(writefile) == "function")
+	and (typeof(readfile) == "function")
+	and (typeof(isfile) == "function")
+
+local function roundNum(n, mult)
+	if type(n) ~= "number" or n ~= n then return 0 end
+	return math.floor(n * mult + 0.5) / mult
+end
+
+local function getPlayerGui()
+	local pg = player:FindFirstChildOfClass("PlayerGui")
+	if not pg then
+		pg = player:WaitForChild("PlayerGui", 10)
+	end
+	return pg
+end
+
+local function getRoot()
+	local char = player.Character
+	if not char then return nil end
+	return char:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHumanoid()
+	local char = player.Character
+	if not char then return nil end
+	return char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getPromptPosition(prompt)
+	if not prompt then return nil end
+	local parent = prompt.Parent
+	if not parent then return nil end
+	if parent:IsA("BasePart") then
+		return parent.Position
+	elseif parent:IsA("Attachment") then
+		return parent.WorldPosition
+	elseif parent:IsA("Model") then
+		local ok, pivot = pcall(function()
+			return parent:GetPivot()
+		end)
+		if ok and pivot then
+			return pivot.Position
+		end
+	end
+	return nil
+end
+
+local function getHumanoidJumpVelocity(hum)
+	if not hum then return 50 end
+	if hum.UseJumpPower then
+		return math.max(hum.JumpPower, 0)
+	end
+	local g = math.max(workspace.Gravity, 1)
+	return math.sqrt(2 * g * math.max(hum.JumpHeight, 0))
+end
+
+local function clampVelocity(vel, maxSpeed)
+	maxSpeed = maxSpeed or 220
+	if not vel then return Vector3.zero end
+	local mag = vel.Magnitude
+	if mag ~= mag then return Vector3.zero end
+	if mag > maxSpeed then
+		return vel.Unit * maxSpeed
+	end
+	return vel
+end
+
+local function setAutoRotateDisabled(hum, disable)
+	if disable then
+		if hum and hum.Parent then
+			if savedHum ~= hum then
+				if savedHum and savedHum.Parent and savedAutoRotate ~= nil then
+					pcall(function() savedHum.AutoRotate = savedAutoRotate end)
+				end
+				savedHum = hum
+				savedAutoRotate = hum.AutoRotate
+			end
+			if hum.AutoRotate then
+				pcall(function() hum.AutoRotate = false end)
+			end
+		end
+	else
+		if savedHum and savedHum.Parent and savedAutoRotate ~= nil then
+			pcall(function() savedHum.AutoRotate = savedAutoRotate end)
+		end
+		savedHum = nil
+		savedAutoRotate = nil
+	end
+end
+
+local function backfillVelocities(frames)
+	local count = #frames
+	if count == 0 then return end
+	if count == 1 then
+		if not frames[1].vel then frames[1].vel = Vector3.zero end
+		return
+	end
+	for i = 1, count do
+		if not frames[i].vel then
+			local a, b
+			if i == 1 then
+				a, b = frames[1], frames[2]
+			elseif i == count then
+				a, b = frames[count - 1], frames[count]
+			else
+				a, b = frames[i - 1], frames[i + 1]
+			end
+			local dt = b.t - a.t
+			if dt > 1e-4 then
+				frames[i].vel = clampVelocity((b.cf.Position - a.cf.Position) / dt, 220)
+			else
+				frames[i].vel = Vector3.zero
+			end
+		end
+	end
+end
+
+local function serializeFrames(frames)
+	local outFrames = table.create(#frames)
+	for i, f in ipairs(frames) do
+		local c = { f.cf:GetComponents() }
+		for k = 1, 12 do
+			c[k] = roundNum(c[k], (k <= 3) and 1000 or 10000)
+		end
+		local v = f.vel or Vector3.zero
+		outFrames[i] = {
+			t = roundNum(f.t, 10000),
+			c = c,
+			v = { roundNum(v.X, 100), roundNum(v.Y, 100), roundNum(v.Z, 100) },
+			s = f.state or "Running",
+		}
+	end
+	return outFrames
+end
+
+local function serializePrompts(prompts)
+	local outPrompts = table.create(#prompts)
+	for i, p in ipairs(prompts) do
+		outPrompts[i] = {
+			t = roundNum(p.t, 10000),
+			pos = { roundNum(p.pos.X, 1000), roundNum(p.pos.Y, 1000), roundNum(p.pos.Z, 1000) },
+			name = p.name,
+		}
+	end
+	return outPrompts
+end
+
+local function serializeJumps(jumps)
+	local outJumps = table.create(#jumps)
+	for i, j in ipairs(jumps) do
+		local entry = {
+			t = roundNum(j.t, 10000),
+			yVel = roundNum(j.yVel, 100),
+		}
+		if j.pos then
+			entry.pos = { roundNum(j.pos.X, 1000), roundNum(j.pos.Y, 1000), roundNum(j.pos.Z, 1000) }
+		end
+		outJumps[i] = entry
+	end
+	return outJumps
+end
+
+local function decodeRouteTable(data)
+	if type(data) ~= "table" then return nil end
+
+	local frames = {}
+	for _, item in ipairs(data.frames or {}) do
+		if type(item.c) == "table" and #item.c == 12 then
+			local vel = nil
+			if type(item.v) == "table" and #item.v == 3 then
+				vel = Vector3.new(
+					tonumber(item.v[1]) or 0,
+					tonumber(item.v[2]) or 0,
+					tonumber(item.v[3]) or 0
+				)
+			end
+			table.insert(frames, {
+				t = tonumber(item.t) or 0,
+				cf = CFrame.new(unpack(item.c)),
+				vel = vel,
+				state = tostring(item.s or "Running"),
+			})
+		end
+	end
+	table.sort(frames, function(a, b) return a.t < b.t end)
+	backfillVelocities(frames)
+
+	local prompts = {}
+	for _, item in ipairs(data.prompts or {}) do
+		local posTbl = item.pos or { 0, 0, 0 }
+		table.insert(prompts, {
+			t = tonumber(item.t) or 0,
+			pos = Vector3.new(tonumber(posTbl[1]) or 0, tonumber(posTbl[2]) or 0, tonumber(posTbl[3]) or 0),
+			name = tostring(item.name or ""),
+		})
+	end
+	table.sort(prompts, function(a, b) return a.t < b.t end)
+
+	local jumps = {}
+	for _, item in ipairs(data.jumps or {}) do
+		local pos = nil
+		if type(item.pos) == "table" and #item.pos == 3 then
+			pos = Vector3.new(tonumber(item.pos[1]) or 0, tonumber(item.pos[2]) or 0, tonumber(item.pos[3]) or 0)
+		end
+		table.insert(jumps, {
+			t = tonumber(item.t) or 0,
+			yVel = tonumber(item.yVel) or 50,
+			pos = pos,
+		})
+	end
+	table.sort(jumps, function(a, b) return a.t < b.t end)
+
+	return { frames = frames, prompts = prompts, jumps = jumps }
+end
+
+local function serializeRoute(frames, prompts, jumps)
+	return HttpService:JSONEncode({
+		version = 5,
+		frames = serializeFrames(frames),
+		prompts = serializePrompts(prompts),
+		jumps = serializeJumps(jumps),
+	})
+end
+
+local function deserializeRoute(raw)
+	local ok, data = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if not ok or type(data) ~= "table" then return nil end
+	return decodeRouteTable(data)
+end
+
+local function cloneCurrentRoute()
+	local clonedFrames = table.create(#State.Frames)
+	for i, f in ipairs(State.Frames) do
+		clonedFrames[i] = { t = f.t, cf = f.cf, vel = f.vel, state = f.state }
+	end
+	local clonedPrompts = table.create(#State.Prompts)
+	for i, p in ipairs(State.Prompts) do
+		clonedPrompts[i] = { t = p.t, pos = p.pos, name = p.name, object = p.object }
+	end
+	local clonedJumps = table.create(#State.Jumps)
+	for i, j in ipairs(State.Jumps) do
+		clonedJumps[i] = { t = j.t, yVel = j.yVel, pos = j.pos }
+	end
+	return clonedFrames, clonedPrompts, clonedJumps
+end
+
+local function persistSlot(slotName)
+	local clonedFrames, clonedPrompts, clonedJumps = cloneCurrentRoute()
+	State.SavedRoutes[slotName] = {
+		frames = clonedFrames,
+		prompts = clonedPrompts,
+		jumps = clonedJumps,
+	}
+
+	if HasFileAPI then
+		local path = SAVE_KEY .. "_" .. slotName .. ".json"
+		pcall(writefile, path, serializeRoute(clonedFrames, clonedPrompts, clonedJumps))
+	end
+end
+
+local function tryReadSlotPath(path)
+	local exists = false
+	pcall(function() exists = isfile(path) end)
+	if not exists then return false end
+	local ok, content = pcall(readfile, path)
+	if ok and content then
+		local decoded = deserializeRoute(content)
+		if decoded and #decoded.frames > 0 then
+			State.Frames = decoded.frames
+			State.Prompts = decoded.prompts
+			State.Jumps = decoded.jumps
+			return true
+		end
+	end
+	return false
+end
+
+local function loadSlot(slotName)
+	if HasFileAPI then
+		if tryReadSlotPath(SAVE_KEY .. "_" .. slotName .. ".json") then
+			return true
+		end
+		if tryReadSlotPath(LEGACY_SAVE_KEY .. "_" .. slotName .. ".json") then
+			return true
+		end
+	end
+
+	local mem = State.SavedRoutes[slotName]
+	if mem and #mem.frames > 0 then
+		State.Frames = table.clone(mem.frames)
+		State.Prompts = table.clone(mem.prompts)
+		State.Jumps = table.clone(mem.jumps or {})
+		backfillVelocities(State.Frames)
+		return true
+	end
+	return false
+end
+
+local ConfigManager = {
+	FileName = "AeroRoute_SharedProfile.json",
+}
+
+local function captureConfig()
+	return {
+		SampleInterval = Config.SampleInterval,
+		MaxSampleRateHz = Config.MaxSampleRateHz,
+		PromptSearchRadius = Config.PromptSearchRadius,
+		PromptDedupeWindow = Config.PromptDedupeWindow,
+		AutoSaveOnStop = Config.AutoSaveOnStop,
+		LoopPlayback = Config.LoopPlayback,
+		InteractKey = Config.InteractKey.Name,
+		MoveMode = Config.MoveMode,
+		PositionLerp = Config.PositionLerp,
+		RotationLerp = Config.RotationLerp,
+		UseVelocityFeedforward = Config.UseVelocityFeedforward,
+		SnapDistanceThreshold = Config.SnapDistanceThreshold,
+		SnapInMoveTo = Config.SnapInMoveTo,
+		MoveToLookahead = Config.MoveToLookahead,
+		MoveToCatchupDist = Config.MoveToCatchupDist,
+		MoveToStopDist = Config.MoveToStopDist,
+		MoveToRefresh = Config.MoveToRefresh,
+		EnforceJumpVelocity = Config.EnforceJumpVelocity,
+		JumpCooldown = Config.JumpCooldown,
+		JumpLateTolerance = Config.JumpLateTolerance,
+		MaxStepDt = Config.MaxStepDt,
+	}
+end
+
+local function applyConfig(tbl, fileVersion)
+	if type(tbl) ~= "table" then return end
+	if type(tbl.SampleInterval) == "number" then
+		Config.SampleInterval = math.clamp(tbl.SampleInterval, 0, 1)
+		-- Для старых профилей v3/v4 со значением 0.016 убираем пропуск кадров
+		if (not fileVersion or fileVersion < 5) and math.abs(Config.SampleInterval - 0.016) < 0.0005 then
+			Config.SampleInterval = 0
+		end
+	end
+	if type(tbl.MaxSampleRateHz) == "number" then Config.MaxSampleRateHz = math.clamp(tbl.MaxSampleRateHz, 15, 240) end
+	if type(tbl.PromptSearchRadius) == "number" then Config.PromptSearchRadius = math.clamp(tbl.PromptSearchRadius, 1, 200) end
+	if type(tbl.PromptDedupeWindow) == "number" then Config.PromptDedupeWindow = math.clamp(tbl.PromptDedupeWindow, 0.05, 2) end
+	if type(tbl.AutoSaveOnStop) == "boolean" then Config.AutoSaveOnStop = tbl.AutoSaveOnStop end
+	if type(tbl.LoopPlayback) == "boolean" then Config.LoopPlayback = tbl.LoopPlayback end
+	if type(tbl.MoveMode) == "string" and (tbl.MoveMode == "Exact" or tbl.MoveMode == "Lerp" or tbl.MoveMode == "MoveTo") then
+		Config.MoveMode = tbl.MoveMode
+	end
+	if type(tbl.PositionLerp) == "number" then Config.PositionLerp = math.clamp(tbl.PositionLerp, 0.05, 1) end
+	if type(tbl.RotationLerp) == "number" then Config.RotationLerp = math.clamp(tbl.RotationLerp, 0.05, 1) end
+	if type(tbl.UseVelocityFeedforward) == "boolean" then Config.UseVelocityFeedforward = tbl.UseVelocityFeedforward end
+	if type(tbl.SnapDistanceThreshold) == "number" then Config.SnapDistanceThreshold = math.clamp(tbl.SnapDistanceThreshold, 1, 50) end
+	if type(tbl.SnapInMoveTo) == "boolean" then Config.SnapInMoveTo = tbl.SnapInMoveTo end
+	if type(tbl.MoveToLookahead) == "number" then Config.MoveToLookahead = math.clamp(tbl.MoveToLookahead, 0.02, 0.8) end
+	if type(tbl.MoveToCatchupDist) == "number" then Config.MoveToCatchupDist = math.clamp(tbl.MoveToCatchupDist, 0.2, 10) end
+	if type(tbl.MoveToStopDist) == "number" then Config.MoveToStopDist = math.clamp(tbl.MoveToStopDist, 0.02, 2) end
+	if type(tbl.MoveToRefresh) == "number" then Config.MoveToRefresh = math.clamp(tbl.MoveToRefresh, 0.02, 2) end
+	if type(tbl.EnforceJumpVelocity) == "boolean" then Config.EnforceJumpVelocity = tbl.EnforceJumpVelocity end
+	if type(tbl.JumpCooldown) == "number" then Config.JumpCooldown = math.clamp(tbl.JumpCooldown, 0.1, 2) end
+	if type(tbl.JumpLateTolerance) == "number" then Config.JumpLateTolerance = math.clamp(tbl.JumpLateTolerance, 0.05, 1) end
+	if type(tbl.MaxStepDt) == "number" then Config.MaxStepDt = math.clamp(tbl.MaxStepDt, 0.02, 0.5) end
+	if type(tbl.InteractKey) == "string" then
+		local ok, key = pcall(function() return Enum.KeyCode[tbl.InteractKey] end)
+		if ok and typeof(key) == "EnumItem" then Config.InteractKey = key end
+	end
+end
+
+function ConfigManager:ExportJSON(includeRoute)
+	local payload = {
+		version = 5,
+		activeSlot = State.ActiveSlot,
+		config = captureConfig(),
+	}
+	if includeRoute ~= false then
+		payload.route = {
+			frames = serializeFrames(State.Frames),
+			prompts = serializePrompts(State.Prompts),
+			jumps = serializeJumps(State.Jumps),
+		}
+	end
+	return HttpService:JSONEncode(payload)
+end
+
+function ConfigManager:ImportJSON(rawJson)
+	if type(rawJson) ~= "string" or rawJson == "" then return false, "empty" end
+	local ok, data = pcall(function() return HttpService:JSONDecode(rawJson) end)
+	if not ok or type(data) ~= "table" then return false, "invalid_json" end
+
+	applyConfig(data.config, tonumber(data.version))
+	if type(data.activeSlot) == "string" and data.activeSlot ~= "" then
+		State.ActiveSlot = data.activeSlot
+	end
+
+	if type(data.route) == "table" then
+		local decoded = decodeRouteTable(data.route)
+		if decoded and #decoded.frames > 0 then
+			State.Frames = decoded.frames
+			State.Prompts = decoded.prompts
+			State.Jumps = decoded.jumps
+		end
+	end
+	return true, "ok"
+end
+
+function ConfigManager:SaveShared()
+	local encoded = self:ExportJSON(true)
+	State.SavedRoutes["_SHARED_CFG"] = encoded
+	if HasFileAPI then
+		pcall(writefile, self.FileName, encoded)
+	end
+	return encoded
+end
+
+function ConfigManager:LoadShared()
+	if HasFileAPI then
+		local exists = false
+		pcall(function() exists = isfile(self.FileName) end)
+		if exists then
+			local ok, raw = pcall(readfile, self.FileName)
+			if ok and raw then
+				return self:ImportJSON(raw)
+			end
+		end
+	end
+	local cached = State.SavedRoutes["_SHARED_CFG"]
+	if cached then
+		return self:ImportJSON(cached)
+	end
+	return false, "not_found"
+end
+
+local function recordFrameNow(elapsed)
+	local root = getRoot()
+	if not root then return false end
+	local hum = getHumanoid()
+	local stateName = "Running"
+	if hum then
+		stateName = hum:GetState().Name
+	end
+	local vel = clampVelocity(root.AssemblyLinearVelocity, 220)
+	table.insert(State.Frames, {
+		t = elapsed,
+		cf = root.CFrame,
+		vel = vel,
+		state = stateName,
+	})
+
+	if State.LastJumpIdx and (elapsed - State.LastJumpTime) <= 0.12 then
+		local j = State.Jumps[State.LastJumpIdx]
+		if j and vel.Y > j.yVel then
+			j.yVel = vel.Y
+		end
+	end
+	return true
+end
+
+local function recordPromptEvent(prompt)
+	if not State.Recording then return false end
+	local root = getRoot()
+	local pos = getPromptPosition(prompt) or (root and root.Position or Vector3.zero)
+	local name = prompt and prompt.Name or ""
+	local t = os.clock() - State.StartTime
+
+	-- Анти-дубликат (InputBegan + PromptTriggered могут сработать оба)
+	for i = #State.Prompts, math.max(1, #State.Prompts - 4), -1 do
+		local prev = State.Prompts[i]
+		if (t - prev.t) <= Config.PromptDedupeWindow then
+			if (prompt and prev.object == prompt)
+				or (prev.name == name and (prev.pos - pos).Magnitude < 1.5) then
+				return false
+			end
+		end
+	end
+
+	table.insert(State.Prompts, {
+		t = t,
+		pos = pos,
+		name = name,
+		object = prompt,
+	})
+	return true
+end
+
+local function recordJumpEvent(hum)
+	if not State.Recording then return false end
+	local root = getRoot()
+	local curY = root and root.AssemblyLinearVelocity.Y or 0
+	local baseJumpVel = getHumanoidJumpVelocity(hum or getHumanoid())
+	local t = os.clock() - State.StartTime
+	local last = State.Jumps[#State.Jumps]
+	if last and (t - last.t) < Config.JumpCooldown then return false end
+	table.insert(State.Jumps, {
+		t = t,
+		yVel = math.max(curY, baseJumpVel, 35),
+		pos = root and root.Position or nil,
+	})
+	State.LastJumpIdx = #State.Jumps
+	State.LastJumpTime = t
+	return true
+end
+
+local function safeTriggerJump(hum, root, jumpEntry)
+	if not hum then return end
+	pcall(function()
+		hum.Jump = true
+		hum:ChangeState(Enum.HumanoidStateType.Jumping)
+	end)
+	if Config.EnforceJumpVelocity and root then
+		local v = root.AssemblyLinearVelocity
+		local targetY = math.max(getHumanoidJumpVelocity(hum), (jumpEntry and jumpEntry.yVel) or 50)
+		if v.Y < targetY * 0.9 then
+			root.AssemblyLinearVelocity = Vector3.new(v.X, targetY, v.Z)
+		end
+	end
+end
+
+local function findBestPromptNear(pos, preferredName)
+	local best, bestDist = nil, Config.PromptSearchRadius
+	for _, desc in ipairs(workspace:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled then
+			local pPos = getPromptPosition(desc)
+			if pPos then
+				local dist = (pPos - pos).Magnitude
+				if dist <= bestDist then
+					if preferredName ~= "" and desc.Name == preferredName then
+						return desc
+					end
+					bestDist = dist
+					best = desc
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function safeFirePrompt(entry)
+	local prompt = entry.object
+	if not (prompt and prompt:IsDescendantOf(workspace) and prompt:IsA("ProximityPrompt")) then
+		prompt = findBestPromptNear(entry.pos, entry.name)
+	end
+	if prompt and typeof(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt)
+	end
+end
+
+local function sampleFrame(frames, elapsed)
+	local count = #frames
+	if count == 0 then return nil, Vector3.zero, "Running" end
+	if elapsed <= frames[1].t then
+		return frames[1].cf, frames[1].vel or Vector3.zero, frames[1].state or "Running"
+	end
+	if elapsed >= frames[count].t then
+		return frames[count].cf, frames[count].vel or Vector3.zero, frames[count].state or "Running"
+	end
+
+	local lo, hi = 1, count
+	while lo + 1 < hi do
+		local mid = (lo + hi) // 2
+		if frames[mid].t <= elapsed then
+			lo = mid
+		else
+			hi = mid
+		end
+	end
+
+	local a = frames[lo]
+	local b = frames[hi]
+	local span = math.max(b.t - a.t, 1e-6)
+	local alpha = math.clamp((elapsed - a.t) / span, 0, 1)
+
+	local cf = a.cf:Lerp(b.cf, alpha)
+	local vel
+	if a.vel and b.vel then
+		vel = a.vel:Lerp(b.vel, alpha)
+	else
+		vel = clampVelocity((b.cf.Position - a.cf.Position) / span, 220)
+	end
+	local state = (alpha < 0.5) and (a.state or "Running") or (b.state or "Running")
+	return cf, vel, state
+end
+
+local function syncHumanoidAnimState(hum, stateName)
+	if not hum then return end
+	local cur = hum:GetState()
+	if stateName == "Jumping" then
+		if cur ~= Enum.HumanoidStateType.Jumping then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+		end
+	elseif stateName == "Freefall" then
+		if cur ~= Enum.HumanoidStateType.Freefall and cur ~= Enum.HumanoidStateType.Jumping then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Freefall) end)
+		end
+	elseif stateName == "Landed" then
+		if cur == Enum.HumanoidStateType.Freefall then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Landed) end)
+		end
+	elseif stateName == "Climbing" then
+		if cur ~= Enum.HumanoidStateType.Climbing then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Climbing) end)
+		end
+	elseif stateName == "Swimming" then
+		if cur ~= Enum.HumanoidStateType.Swimming then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Swimming) end)
+		end
+	elseif stateName == "Running" or stateName == "RunningNoPhysics" then
+		if cur == Enum.HumanoidStateType.Freefall then
+			pcall(function() hum:ChangeState(Enum.HumanoidStateType.Running) end)
+		end
+	end
+end
+
+local function makeDraggable(target, handle)
+	local dragging = false
+	local dragInput = nil
+	local dragStart = nil
+	local startPos = nil
+
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = target.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+
+	handle.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input)
+		if input == dragInput and dragging and dragStart and startPos then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
+local function waitPlaybackStep(mode)
+	if mode == "MoveTo" then
+		RunService.Stepped:Wait()
+	else
+		RunService.Heartbeat:Wait()
+	end
+end
+
+local function nextMoveMode(currentMode)
+	if currentMode == "Exact" then
+		return "Lerp"
+	elseif currentMode == "Lerp" then
+		return "MoveTo"
+	else
+		return "Exact"
+	end
+end
+
+local function buildUI()
+	local pg = getPlayerGui()
+	if not pg then
+		warn("[AeroRouteUI] PlayerGui not found")
+		return function() end, nil, nil
+	end
+
+	local old = pg:FindFirstChild("AeroRouteUI")
+	if old then
+		old:Destroy()
+	end
+
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "AeroRouteUI"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	gui.DisplayOrder = 9999
+	gui.Enabled = true
+	gui.Parent = pg
+
+	local frame = Instance.new("Frame")
+	frame.Name = "Main"
+	frame.Size = UDim2.fromOffset(250, 250)
+	frame.Position = UDim2.fromOffset(20, 120)
+	frame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+	frame.BorderSizePixel = 0
+	frame.Active = true
+	frame.Visible = true
+	frame.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = frame
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -20, 0, 28)
+	title.Position = UDim2.fromOffset(10, 4)
+	title.BackgroundTransparency = 1
+	title.Active = true
+	title.Text = "Route + Prompt Recorder v4"
+	title.TextColor3 = Color3.fromRGB(235, 240, 250)
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 13
+	title.Parent = frame
+
+	makeDraggable(frame, title)
+
+	local status = Instance.new("TextLabel")
+	status.Size = UDim2.new(1, -20, 0, 18)
+	status.Position = UDim2.fromOffset(10, 30)
+	status.BackgroundTransparency = 1
+	status.Text = "IDLE | 0f | 0p | 0j"
+	status.TextColor3 = Color3.fromRGB(155, 165, 185)
+	status.TextXAlignment = Enum.TextXAlignment.Left
+	status.Font = Enum.Font.Gotham
+	status.TextSize = 11
+	status.Parent = frame
+
+	local function makeBtn(text, x, y, w, color)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.fromOffset(w, 30)
+		b.Position = UDim2.fromOffset(x, y)
+		b.BackgroundColor3 = color
+		b.Text = text
+		b.TextColor3 = Color3.fromRGB(255, 255, 255)
+		b.Font = Enum.Font.GothamMedium
+		b.TextSize = 12
+		b.BorderSizePixel = 0
+		b.Parent = frame
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 6)
+		c.Parent = b
+		return b
+	end
+
+	local recBtn = makeBtn("Record", 10, 56, 110, Color3.fromRGB(185, 55, 65))
+	local playBtn = makeBtn("Play", 130, 56, 110, Color3.fromRGB(45, 135, 95))
+	local saveBtn = makeBtn("Save Slot", 10, 94, 110, Color3.fromRGB(55, 75, 115))
+	local loadBtn = makeBtn("Load Slot", 130, 94, 110, Color3.fromRGB(55, 75, 115))
+	local loopBtn = makeBtn("Loop: OFF", 10, 132, 110, Color3.fromRGB(40, 44, 54))
+	local clearBtn = makeBtn("Clear", 130, 132, 110, Color3.fromRGB(40, 44, 54))
+	local modeBtn = makeBtn("Mode: " .. Config.MoveMode, 10, 170, 230, Color3.fromRGB(65, 60, 95))
+	local copyCfgBtn = makeBtn("Copy CFG", 10, 208, 110, Color3.fromRGB(70, 95, 120))
+	local pasteCfgBtn = makeBtn("Paste CFG", 130, 208, 110, Color3.fromRGB(70, 95, 120))
+
+	local function refreshStatus()
+		if State.Recording then
+			status.Text = string.format("REC | %df | %dp | %dj", #State.Frames, #State.Prompts, #State.Jumps)
+		elseif State.Playing then
+			status.Text = string.format(
+				"PLAY %d%% | err %.2f | %s",
+				math.floor(State.LastProgress * 100 + 0.5),
+				State.LastDrift,
+				Config.MoveMode
+			)
+		else
+			status.Text = string.format("IDLE | %df | %dp | %dj", #State.Frames, #State.Prompts, #State.Jumps)
+		end
+	end
+
+	local function stopAll(skipFinalSample)
+		local wasRec = State.Recording
+		local wasPlay = State.Playing
+		State.PlayToken += 1
+		State.Recording = false
+		State.Playing = false
+		State.LastJumpIdx = nil
+		recBtn.Text = "Record"
+		playBtn.Text = "Play"
+
+		if wasPlay then
+			local hum = getHumanoid()
+			if hum then
+				pcall(function() hum:Move(Vector3.zero, false) end)
+			end
+			setAutoRotateDisabled(nil, false)
+		end
+
+		if wasRec and not skipFinalSample and #State.Frames > 0 then
+			local finalElapsed = os.clock() - State.StartTime
+			if finalElapsed > State.Frames[#State.Frames].t then
+				recordFrameNow(finalElapsed)
+			end
+		end
+
+		if wasRec and Config.AutoSaveOnStop and #State.Frames > 0 then
+			persistSlot(State.ActiveSlot)
+			ConfigManager:SaveShared()
+		end
+		refreshStatus()
+	end
+
+	recBtn.MouseButton1Click:Connect(function()
+		if State.Recording then
+			stopAll()
+			return
+		end
+		stopAll(true)
+		State.Frames = {}
+		State.Prompts = {}
+		State.Jumps = {}
+		State.LastJumpIdx = nil
+		State.LastJumpTime = -999
+		State.StartTime = os.clock()
+		State.LastSample = State.StartTime
+		State.Recording = true
+		recBtn.Text = "Stop"
+		recordFrameNow(0)
+		refreshStatus()
+	end)
+
+	playBtn.MouseButton1Click:Connect(function()
+		if State.Playing then
+			stopAll()
+			return
+		end
+		if #State.Frames == 0 then
+			ConfigManager:LoadShared()
+			if #State.Frames == 0 then
+				loadSlot(State.ActiveSlot)
+			end
+		end
+		if #State.Frames == 0 then return end
+
+		stopAll(true)
+		State.Playing = true
+		State.LastDrift = 0
+		State.LastProgress = 0
+		local myToken = State.PlayToken
+		playBtn.Text = "Stop"
+		refreshStatus()
+
+		task.spawn(function()
+			repeat
+				local pIdx = 1
+				local jIdx = 1
+				local totalT = State.Frames[#State.Frames].t
+				local firstSnapDone = false
+				local firstStep = true
+				local elapsed = 0
+				local lastTick = os.clock()
+				local lastStatusUpdate = 0
+
+				while State.Playing and State.PlayToken == myToken and elapsed <= totalT do
+					local activeMode = Config.MoveMode
+					local now = os.clock()
+					local rawDt = now - lastTick
+					lastTick = now
+					local dt = math.clamp(rawDt, 1 / 240, Config.MaxStepDt)
+
+					if firstStep then
+						firstStep = false
+						elapsed = 0
+						dt = 1 / 60
+					else
+						elapsed += dt
+					end
+
+					local sampleT = math.min(elapsed, totalT)
+					local root = getRoot()
+					local hum = getHumanoid()
+					local targetCF, targetVel, animState = sampleFrame(State.Frames, sampleT)
+
+					if activeMode == "MoveTo" and hum and root and targetCF then
+						setAutoRotateDisabled(nil, false)
+
+						local dist = (root.Position - targetCF.Position).Magnitude
+						if Config.SnapInMoveTo and (not firstSnapDone or dist > Config.SnapDistanceThreshold) then
+							firstSnapDone = true
+							root.AssemblyAngularVelocity = Vector3.zero
+							root.AssemblyLinearVelocity = Vector3.zero
+							root.CFrame = targetCF
+							dist = 0
+						else
+							firstSnapDone = true
+						end
+						State.LastDrift = dist
+
+						while jIdx <= #State.Jumps and State.Jumps[jIdx].t <= sampleT do
+							local jEntry = State.Jumps[jIdx]
+							if (sampleT - jEntry.t) <= Config.JumpLateTolerance then
+								safeTriggerJump(hum, root, jEntry)
+							end
+							jIdx += 1
+						end
+
+						local lookT = math.min(sampleT + Config.MoveToLookahead, totalT)
+						local lookCF = sampleFrame(State.Frames, lookT) or targetCF
+
+						local flatCurrErr = Vector3.new(
+							targetCF.Position.X - root.Position.X,
+							0,
+							targetCF.Position.Z - root.Position.Z
+						)
+						local currErrDist = flatCurrErr.Magnitude
+						local targetHorizSpeed = Vector3.new(targetVel.X, 0, targetVel.Z).Magnitude
+
+						local aimPos = (currErrDist > Config.MoveToCatchupDist) and targetCF.Position or lookCF.Position
+						local toAim = Vector3.new(
+							aimPos.X - root.Position.X,
+							0,
+							aimPos.Z - root.Position.Z
+						)
+						local aimDist = toAim.Magnitude
+
+						if (targetHorizSpeed < 0.5 and currErrDist <= Config.MoveToStopDist) or aimDist <= Config.MoveToStopDist then
+							hum:Move(Vector3.zero, false)
+						else
+							local dir = toAim.Unit
+							if targetHorizSpeed < 2.0 and currErrDist < 0.8 then
+								local factor = math.clamp(currErrDist / 0.8, 0.15, 1)
+								dir = dir * factor
+							end
+							hum:Move(dir, false)
+						end
+					elseif root and targetCF then
+						setAutoRotateDisabled(hum, true)
+						local current = root.CFrame
+						local dist = (current.Position - targetCF.Position).Magnitude
+
+						if activeMode == "Exact" then
+							if not firstSnapDone then
+								firstSnapDone = true
+								root.AssemblyAngularVelocity = Vector3.zero
+								root.AssemblyLinearVelocity = Vector3.zero
+								root.CFrame = targetCF
+							else
+								root.AssemblyAngularVelocity = Vector3.zero
+								root.AssemblyLinearVelocity = targetVel
+								root.CFrame = targetCF
+							end
+							State.LastDrift = (root.Position - targetCF.Position).Magnitude
+						else
+							-- Режим Lerp: FPS-независимое сглаживание + компенсация по скорости (без лага)
+							if not firstSnapDone or dist > Config.SnapDistanceThreshold then
+								firstSnapDone = true
+								root.AssemblyAngularVelocity = Vector3.zero
+								root.AssemblyLinearVelocity = Vector3.zero
+								root.CFrame = targetCF
+							else
+								local scale = math.clamp(dt * 60, 0.05, 6)
+								local posAlpha = 1 - math.pow(1 - Config.PositionLerp, scale)
+								local rotAlpha = 1 - math.pow(1 - Config.RotationLerp, scale)
+
+								local basePos = current.Position
+								if Config.UseVelocityFeedforward then
+									basePos = basePos + targetVel * dt
+								end
+
+								local smoothPos = basePos:Lerp(targetCF.Position, posAlpha)
+								local smoothRot = current.Rotation:Lerp(targetCF.Rotation, rotAlpha)
+
+								root.AssemblyAngularVelocity = Vector3.zero
+								root.AssemblyLinearVelocity = targetVel
+								root.CFrame = CFrame.new(smoothPos) * smoothRot
+							end
+							State.LastDrift = (root.Position - targetCF.Position).Magnitude
+						end
+						syncHumanoidAnimState(hum, animState)
+					end
+
+					while pIdx <= #State.Prompts and State.Prompts[pIdx].t <= sampleT do
+						safeFirePrompt(State.Prompts[pIdx])
+						pIdx += 1
+					end
+
+					State.LastProgress = (totalT > 0) and math.clamp(sampleT / totalT, 0, 1) or 1
+					if (now - lastStatusUpdate) >= 0.08 then
+						lastStatusUpdate = now
+						refreshStatus()
+					end
+
+					if elapsed >= totalT then
+						break
+					end
+					waitPlaybackStep(activeMode)
+				end
+
+				if State.Playing and State.PlayToken == myToken then
+					-- Финальная доводка на последний кадр и сброс оставшихся промптов
+					local root = getRoot()
+					local hum = getHumanoid()
+					local finalFrame = State.Frames[#State.Frames]
+					if finalFrame and root then
+						if Config.MoveMode == "MoveTo" then
+							if hum then
+								pcall(function() hum:Move(Vector3.zero, false) end)
+							end
+						else
+							root.AssemblyAngularVelocity = Vector3.zero
+							root.AssemblyLinearVelocity = Vector3.zero
+							root.CFrame = finalFrame.cf
+							State.LastDrift = 0
+						end
+					end
+					while pIdx <= #State.Prompts do
+						safeFirePrompt(State.Prompts[pIdx])
+						pIdx += 1
+					end
+					State.LastProgress = 1
+					refreshStatus()
+				end
+				if totalT <= 0 then
+					waitPlaybackStep(Config.MoveMode)
+				end
+			until not (State.Playing and State.PlayToken == myToken and Config.LoopPlayback)
+
+			if State.PlayToken == myToken then
+				stopAll(true)
+			end
+		end)
+	end)
+
+	saveBtn.MouseButton1Click:Connect(function()
+		persistSlot(State.ActiveSlot)
+		ConfigManager:SaveShared()
+		refreshStatus()
+	end)
+
+	loadBtn.MouseButton1Click:Connect(function()
+		if not ConfigManager:LoadShared() then
+			loadSlot(State.ActiveSlot)
+		end
+		modeBtn.Text = "Mode: " .. Config.MoveMode
+		loopBtn.Text = Config.LoopPlayback and "Loop: ON" or "Loop: OFF"
+		refreshStatus()
+	end)
+
+	loopBtn.MouseButton1Click:Connect(function()
+		Config.LoopPlayback = not Config.LoopPlayback
+		loopBtn.Text = Config.LoopPlayback and "Loop: ON" or "Loop: OFF"
+	end)
+
+	clearBtn.MouseButton1Click:Connect(function()
+		stopAll(true)
+		State.Frames = {}
+		State.Prompts = {}
+		State.Jumps = {}
+		State.LastDrift = 0
+		State.LastProgress = 0
+		refreshStatus()
+	end)
+
+	modeBtn.MouseButton1Click:Connect(function()
+		Config.MoveMode = nextMoveMode(Config.MoveMode)
+		modeBtn.Text = "Mode: " .. Config.MoveMode
+		if Config.MoveMode == "MoveTo" then
+			setAutoRotateDisabled(nil, false)
+		end
+		if State.Playing then
+			refreshStatus()
+		end
+	end)
+
+	copyCfgBtn.MouseButton1Click:Connect(function()
+		local raw = ConfigManager:SaveShared()
+		if typeof(setclipboard) == "function" then
+			pcall(setclipboard, raw)
+			status.Text = "CFG copied to clipboard"
+		else
+			status.Text = "CFG saved to shared slot"
+		end
+	end)
+
+	pasteCfgBtn.MouseButton1Click:Connect(function()
+		if typeof(getclipboard) == "function" then
+			local ok, raw = pcall(getclipboard)
+			if ok and type(raw) == "string" and #raw > 0 then
+				local imported = ConfigManager:ImportJSON(raw)
+				if imported then
+					ConfigManager:SaveShared()
+					modeBtn.Text = "Mode: " .. Config.MoveMode
+					loopBtn.Text = Config.LoopPlayback and "Loop: ON" or "Loop: OFF"
+					refreshStatus()
+					return
+				end
+			end
+		end
+		ConfigManager:LoadShared()
+		modeBtn.Text = "Mode: " .. Config.MoveMode
+		loopBtn.Text = Config.LoopPlayback and "Loop: ON" or "Loop: OFF"
+		refreshStatus()
+	end)
+
+	return refreshStatus, modeBtn, loopBtn
+end
+
+local refreshStatus, modeBtn, loopBtn = buildUI()
+ConfigManager:LoadShared()
+if #State.Frames == 0 then
+	loadSlot(State.ActiveSlot)
+end
+if modeBtn then modeBtn.Text = "Mode: " .. Config.MoveMode end
+if loopBtn then loopBtn.Text = Config.LoopPlayback and "Loop: ON" or "Loop: OFF" end
+refreshStatus()
+
+local jumpConn
+local function bindCharacterJump(char)
+	if jumpConn then
+		jumpConn:Disconnect()
+		jumpConn = nil
+	end
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+	jumpConn = hum.StateChanged:Connect(function(_, newState)
+		if State.Recording and newState == Enum.HumanoidStateType.Jumping then
+			if recordJumpEvent(hum) then
+				refreshStatus()
+			end
+		end
+	end)
+end
+
+if player.Character then bindCharacterJump(player.Character) end
+player.CharacterAdded:Connect(bindCharacterJump)
+
+ProximityPromptService.PromptTriggered:Connect(function(prompt, who)
+	if who == player and State.Recording then
+		if recordPromptEvent(prompt) then
+			refreshStatus()
+		end
+	end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gp)
+	if gp or not State.Recording then return end
+	if input.KeyCode == Config.InteractKey then
+		local root = getRoot()
+		local pos = root and root.Position or Vector3.zero
+		local prompt = findBestPromptNear(pos, "")
+		-- Записываем через InputBegan только мгновенные промпты (удерживаемые придут через PromptTriggered)
+		if prompt and (prompt.HoldDuration or 0) <= 0.05 then
+			if recordPromptEvent(prompt) then
+				refreshStatus()
+			end
+		end
+	end
+end)
+
+RunService.Heartbeat:Connect(function()
+	if not State.Recording then return end
+	local now = os.clock()
+	local interval = Config.SampleInterval
+	if interval <= 0 then
+		interval = (Config.MaxSampleRateHz > 0) and (1 / Config.MaxSampleRateHz) or 0
+	end
+	local effectiveMin = math.max(0, interval - 0.0015)
+	if effectiveMin > 0 and (now - State.LastSample) < effectiveMin then return end
+	State.LastSample = now
+
+	local elapsed = now - State.StartTime
+	if recordFrameNow(elapsed) and (#State.Frames % 20) == 0 then
+		refreshStatus()
+	end
+end)
