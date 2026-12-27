@@ -1,0 +1,2197 @@
+--[[
+    Aero Route v6.2 — Precision Human Edition (aalloo_54)
+    Полная переработка движка записи и воспроизведения движений.
+
+    Что исправлено (почему раньше движение повторялось плохо):
+    1. Убран глючный спам Humanoid:MoveTo (он резал углы, тормозил за 1 студ,
+       терял паузы и сбрасывал шаг каждый кадр). Вместо него —
+       Humanoid:Move(dir, false) с записью реального MoveDirection (джойстик/WASD)
+       и замкнутым контуром коррекции позиции (closed-loop PID).
+    2. Убрано опрашивание прыжков по таймеру 0.05с (из-за него половина прыжков
+       пропадала). Теперь прыжки ловятся МГНОВЕННО через события
+       Humanoid.StateChanged / Jumping, сохраняют yVel и используют coyote-time
+       + ожидание приземления (прыжок не отбрасывается, если чуть не долетел).
+    3. Настоящее время os.clock() вместо накопления зажатого dt (тайминг не
+       уплывает при просадках FPS на телефоне) + защита от фризов > 0.25с.
+    4. Авто-подход к стартовой точке (AutoAlignStart) перед началом и при цикле.
+    5. 3 режима в 1 клик прямо на главном экране:
+       - "Точный+" (Hybrid, по умолч.): 100% Move + мягкая микро-доводка при
+         дрейфе > SoftSyncStart (не соскальзывает с узких краёв и платформ).
+       - "Живой" (Move): чистая физика Humanoid:Move без единой правки позиции CFrame.
+       - "1:1" (Exact): точный повтор CFrame + скорости + анимации ходьбы.
+    6. Восстановление скорости и MoveDirection при загрузке старых маршрутов.
+    7. Экспорт больше не вырезает vx/vy/vz/mx/mz по умолчанию.
+    8. ProximityPrompt запоминают точные координаты, путь и текст объекта.
+    9. Исправлена кнопка AR: перетаскивание больше не скрывает/открывает меню случайно.
+    10. Полная совместимость с конфигами aalloo_54 (AERO6C: с/без == и JSON).
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local UserInputService = game:GetService("UserInputService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+
+-- =========================================================
+-- 1. ЕДИНЫЙ КОНФИГ (v6.2, совместим с aalloo_54 / AERO6C)
+-- =========================================================
+local CONFIG_VERSION = 6
+local SINGLE_SLOT = "Slot1"
+local DEFAULT_NAME = "aalloo_54"
+local CONFIG_FILE = "aero_route_v6_config.json"
+local ROUTE_FILE = "aero_route_v6_slot1.json"
+local UI_NAME = "AeroRouteV6SingleUI"
+local AERO_PREFIX = "AERO6C:"
+
+local PLAY_MODES = { "Hybrid", "Move", "Exact" }
+local PLAY_MODE_LABELS = {
+    Hybrid = "Точный+ (Move+)",
+    Move   = "Живой (Move)",
+    Exact  = "1:1 (CFrame)",
+}
+
+local STATE_TO_CODE = {
+    [Enum.HumanoidStateType.Running] = "Run",
+    [Enum.HumanoidStateType.RunningNoPhysics] = "Run",
+    [Enum.HumanoidStateType.Jumping] = "Jmp",
+    [Enum.HumanoidStateType.Freefall] = "Air",
+    [Enum.HumanoidStateType.Landed] = "Lnd",
+    [Enum.HumanoidStateType.Climbing] = "Clm",
+    [Enum.HumanoidStateType.Swimming] = "Swm",
+    [Enum.HumanoidStateType.Seated] = "Sit",
+    [Enum.HumanoidStateType.PlatformStanding] = "Stn",
+}
+
+local DEFAULT_CONFIG = {
+    MoveMode = "MoveTo",           -- Для обратной совместимости с AERO6C
+    PlayMode = "Hybrid",           -- "Hybrid" (Точный+) | "Move" (Живой) | "Exact" (1:1)
+    LoopPlayback = true,
+    SampleInterval = 0.025,        -- 40 Гц: плавные повороты и кривые
+    JumpCooldown = 0.16,
+    PositionLerp = 0.24,           -- Сила мягкой доводки в Точный+
+    RotationLerp = 0.28,           -- Плавность поворота при стрейфе/стоянии
+    MoveToLookahead = 0.06,        -- Короткое упреждение только на прямых (не режет углы)
+    MoveToCatchupDist = 1.25,      -- Порог прямого догона к точке
+    MoveToStopDist = 0.16,         -- Точность остановки на паузе
+    TrackGain = 1.9,               -- Сила удержания на линии маршрута (closed-loop)
+    SoftSyncStart = 0.65,          -- До этого дрейфа в Точный+ CFrame вообще не трогается
+    AutoAlignStart = true,         -- Авто-подход к старту перед началом / при цикле
+    AlignStartMaxDist = 45,        -- Макс. дистанция авто-подхода (студы)
+    SnapInMoveTo = false,          -- Аварийный телепорт при сильном отрыве
+    SnapDistanceThreshold = 8,
+    UseVelocityFeedforward = true, -- Учёт скорости (безопасно, не кидает цель за стену)
+    MatchWalkSpeed = false,        -- Синхр. WalkSpeed с записанным (вкл. если есть спринт)
+    JumpLateTolerance = 0.30,      -- Окно ожидания приземления для прыжка
+    JumpCoyoteTime = 0.15,         -- Допуск прыжка сразу после края ступени/рампы
+    EnforceJumpVelocity = true,
+    MaxStepDt = 0.1,
+    MaxSampleRateHz = 120,
+    ExportRateHz = 40,
+    ExportYawOnly = false,         -- false = сохранять vx/vy/vz и mx/mz при экспорте
+    AutoSaveOnStop = true,
+    InteractKey = "E",
+    PromptSearchRadius = 18,
+    PromptDedupeWindow = 0.35,
+}
+
+local FIELD_META = {
+    -- Основные
+    { key = "LoopPlayback",           kind = "bool",   label = "Зацикливание (Loop)" },
+    { key = "AutoAlignStart",         kind = "bool",   label = "Подход к старту" },
+    { key = "AlignStartMaxDist",      kind = "number", label = "Макс. подход (студы)", min = 2, max = 250 },
+    { key = "SampleInterval",         kind = "number", label = "Интервал записи (с)", min = 0.008, max = 0.5 },
+    -- Точность следования
+    { key = "TrackGain",              kind = "number", label = "Удержание линии (PID)", min = 0.2, max = 6.0 },
+    { key = "SoftSyncStart",          kind = "number", label = "Порог доводки (ст.)", min = 0.1, max = 5.0 },
+    { key = "PositionLerp",           kind = "number", label = "Сила доводки (Lerp)", min = 0.02, max = 0.85 },
+    { key = "RotationLerp",           kind = "number", label = "Плавность поворота", min = 0.02, max = 1.0 },
+    { key = "MoveToLookahead",        kind = "number", label = "Упрежд. на прямых (с)", min = 0.0, max = 0.4 },
+    { key = "MoveToCatchupDist",      kind = "number", label = "Дистанция догона", min = 0.2, max = 20.0 },
+    { key = "MoveToStopDist",         kind = "number", label = "Точность стопа (ст.)", min = 0.03, max = 3.0 },
+    { key = "UseVelocityFeedforward", kind = "bool",   label = "Feedforward скорости" },
+    { key = "MatchWalkSpeed",         kind = "bool",   label = "Синхр. WalkSpeed" },
+    { key = "SnapInMoveTo",           kind = "bool",   label = "Аварийный Snap" },
+    { key = "SnapDistanceThreshold",  kind = "number", label = "Порог Snap (студы)", min = 1.0, max = 200.0 },
+    -- Прыжки
+    { key = "JumpCooldown",           kind = "number", label = "Кулдаун прыжка (с)", min = 0.05, max = 2.0 },
+    { key = "JumpLateTolerance",      kind = "number", label = "Допуск прыжка (с)", min = 0.05, max = 1.5 },
+    { key = "JumpCoyoteTime",         kind = "number", label = "Coyote-time (с)", min = 0.0, max = 0.5 },
+    { key = "EnforceJumpVelocity",    kind = "bool",   label = "Точная сила прыжка" },
+    -- Запись / экспорт
+    { key = "MaxStepDt",              kind = "number", label = "Макс. шаг dt (с)", min = 0.01, max = 0.5 },
+    { key = "MaxSampleRateHz",        kind = "number", label = "Макс. частота (Гц)", min = 10, max = 240 },
+    { key = "ExportRateHz",           kind = "number", label = "Частота экспорта (Гц)", min = 5, max = 120 },
+    { key = "ExportYawOnly",          kind = "bool",   label = "Только Yaw (урезает!)" },
+    { key = "AutoSaveOnStop",         kind = "bool",   label = "Автосохранение стопа" },
+    -- Взаимодействие
+    { key = "InteractKey",            kind = "string", label = "Клавиша Interact" },
+    { key = "PromptSearchRadius",     kind = "number", label = "Радиус Prompt", min = 1, max = 100 },
+    { key = "PromptDedupeWindow",     kind = "number", label = "Антидубль Prompt (с)", min = 0.05, max = 5.0 },
+}
+
+-- =========================================================
+-- 2. СОСТОЯНИЕ И БЕЗОПАСНЫЕ ОБЁРТКИ СРЕДЫ
+-- =========================================================
+local function cloneTable(src)
+    local out = {}
+    for k, v in pairs(src) do
+        out[k] = v
+    end
+    return out
+end
+
+local function isValidPlayMode(mode)
+    for _, m in ipairs(PLAY_MODES) do
+        if m == mode then return true end
+    end
+    return false
+end
+
+local state = {
+    version = CONFIG_VERSION,
+    activeSlot = SINGLE_SLOT,
+    name = DEFAULT_NAME,
+    author = "",
+    config = cloneTable(DEFAULT_CONFIG),
+
+    recording = false,
+    playing = false,
+    playPhase = "idle", -- "idle" | "aligning" | "playing"
+
+    samples = {},
+    jumps = {},
+    prompts = {},
+
+    recConn = nil,
+    playConn = nil,
+    promptConn = nil,
+    charConns = {},
+    charAddedConn = nil,
+
+    recStartTime = 0,
+    lastSampleClock = 0,
+    lastRecJumpClock = -10,
+    lastRecJumpIdx = nil,
+
+    playStartClock = 0,
+    lastPlayTick = 0,
+    playTime = 0,
+    alignStartClock = 0,
+    alignStuckPos = nil,
+    alignStuckClock = 0,
+    jumpIndex = 1,
+    promptIndex = 1,
+    lastJumpClock = -10,
+    lastGroundedClock = -10,
+    lastPromptTime = {},
+    lastStatusClock = 0,
+    lastDrift = 0,
+
+    origAutoRotate = nil,
+    origWalkSpeed = nil,
+    savedHum = nil,
+
+    panelVisible = true,
+    activeTab = "main",
+    statusText = "Готово: " .. DEFAULT_NAME,
+    statusColor = Color3.fromRGB(116, 214, 152),
+}
+
+local ui = {
+    controls = {},
+    dragConns = {},
+}
+
+local function getFileAPI()
+    return type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+end
+
+local function safeWriteFile(path, content)
+    if not getFileAPI() then return false end
+    local ok = pcall(writefile, path, content)
+    return ok
+end
+
+local function safeReadFile(path)
+    if not getFileAPI() then return nil end
+    local okExists, exists = pcall(isfile, path)
+    if not okExists or not exists then return nil end
+    local okRead, content = pcall(readfile, path)
+    if okRead and type(content) == "string" then return content end
+    return nil
+end
+
+local function safeCopyClipboard(text)
+    if type(setclipboard) == "function" then
+        local ok = pcall(setclipboard, text)
+        if ok then return true end
+    end
+    if type(toclipboard) == "function" then
+        local ok = pcall(toclipboard, text)
+        if ok then return true end
+    end
+    return false
+end
+
+local function getGuiParent()
+    if type(gethui) == "function" then
+        local ok, gui = pcall(gethui)
+        if ok and gui then return gui end
+    end
+    local okCore = pcall(function() return CoreGui:GetChildren() end)
+    if okCore then return CoreGui end
+    return player:WaitForChild("PlayerGui")
+end
+
+-- Очистка старой копии скрипта при перезапуске
+local guiParent = getGuiParent()
+local oldGui = guiParent:FindFirstChild(UI_NAME)
+if oldGui then
+    pcall(function() oldGui:Destroy() end)
+end
+if type(getgenv) == "function" then
+    local env = getgenv()
+    if env and type(env._AeroRouteV6Cleanup) == "function" then
+        pcall(env._AeroRouteV6Cleanup)
+    end
+end
+
+-- =========================================================
+-- 3. BIT-УТИЛИТЫ, CRC32 И BASE64 (С АВТО-PADDING "==")
+-- =========================================================
+local b32 = bit32
+
+local function fallbackBand(a, b)
+    local res, p = 0, 1
+    while a > 0 and b > 0 do
+        local ra, rb = a % 2, b % 2
+        if ra == 1 and rb == 1 then res = res + p end
+        a = (a - ra) / 2
+        b = (b - rb) / 2
+        p = p * 2
+    end
+    return res
+end
+
+local function fallbackBxor(a, b)
+    local res, p = 0, 1
+    while a > 0 or b > 0 do
+        local ra, rb = a % 2, b % 2
+        if ra ~= rb then res = res + p end
+        a = (a - ra) / 2
+        b = (b - rb) / 2
+        p = p * 2
+    end
+    return res
+end
+
+local function fallbackRshift(a, n)
+    return math.floor(a / (2 ^ n))
+end
+
+local function fallbackLshift(a, n)
+    return (a * (2 ^ n)) % 4294967296
+end
+
+local band = (b32 and b32.band) or fallbackBand
+local bxor = (b32 and b32.bxor) or fallbackBxor
+local rshift = (b32 and b32.rshift) or fallbackRshift
+local lshift = (b32 and b32.lshift) or fallbackLshift
+
+local crcTable = {}
+for i = 0, 255 do
+    local c = i
+    for _ = 1, 8 do
+        if band(c, 1) ~= 0 then
+            c = bxor(rshift(c, 1), 0xEDB88320)
+        else
+            c = rshift(c, 1)
+        end
+    end
+    crcTable[i] = c
+end
+
+local function crc32Bytes(str)
+    local crc = 0xFFFFFFFF
+    for i = 1, #str do
+        local byte = string.byte(str, i)
+        local idx = band(bxor(crc, byte), 0xFF)
+        crc = bxor(rshift(crc, 8), crcTable[idx])
+    end
+    return bxor(crc, 0xFFFFFFFF)
+end
+
+local function u32ToBytesBE(n)
+    local b1 = band(rshift(n, 24), 0xFF)
+    local b2 = band(rshift(n, 16), 0xFF)
+    local b3 = band(rshift(n, 8), 0xFF)
+    local b4 = band(n, 0xFF)
+    return string.char(b1, b2, b3, b4)
+end
+
+local function bytesBEToU32(str, offset)
+    offset = offset or 1
+    local b1, b2, b3, b4 = string.byte(str, offset, offset + 3)
+    if not b4 then return nil end
+    return lshift(b1, 24) + lshift(b2, 16) + lshift(b3, 8) + b4
+end
+
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local B64_MAP = {}
+for i = 1, #B64_CHARS do
+    B64_MAP[string.sub(B64_CHARS, i, i)] = i - 1
+end
+
+local function base64Encode(data)
+    local out = {}
+    local len = #data
+    local i = 1
+    while i <= len do
+        local b1 = string.byte(data, i) or 0
+        local b2 = string.byte(data, i + 1)
+        local b3 = string.byte(data, i + 2)
+        local n = lshift(b1, 16) + lshift(b2 or 0, 8) + (b3 or 0)
+        local c1 = band(rshift(n, 18), 63) + 1
+        local c2 = band(rshift(n, 12), 63) + 1
+        local c3 = band(rshift(n, 6), 63) + 1
+        local c4 = band(n, 63) + 1
+        out[#out + 1] = string.sub(B64_CHARS, c1, c1)
+        out[#out + 1] = string.sub(B64_CHARS, c2, c2)
+        out[#out + 1] = b2 and string.sub(B64_CHARS, c3, c3) or "="
+        out[#out + 1] = b3 and string.sub(B64_CHARS, c4, c4) or "="
+        i = i + 3
+    end
+    return table.concat(out)
+end
+
+local function base64Decode(input)
+    local s = string.gsub(input, "%s+", "")
+    s = string.gsub(s, "-", "+")
+    s = string.gsub(s, "_", "/")
+    s = string.gsub(s, "=+$", "")
+    local rem = #s % 4
+    if rem == 1 then
+        return nil, "Неверная длина Base64"
+    elseif rem == 2 then
+        s = s .. "=="
+    elseif rem == 3 then
+        s = s .. "="
+    end
+    local out = {}
+    local i = 1
+    local len = #s
+    while i <= len do
+        local ch1 = string.sub(s, i, i)
+        local ch2 = string.sub(s, i + 1, i + 1)
+        local ch3 = string.sub(s, i + 2, i + 2)
+        local ch4 = string.sub(s, i + 3, i + 3)
+        local v1 = B64_MAP[ch1]
+        local v2 = B64_MAP[ch2]
+        local v3 = (ch3 == "=") and 0 or B64_MAP[ch3]
+        local v4 = (ch4 == "=") and 0 or B64_MAP[ch4]
+        if v1 == nil or v2 == nil or v3 == nil or v4 == nil then
+            return nil, "Недопустимые символы Base64"
+        end
+        local n = lshift(v1, 18) + lshift(v2, 12) + lshift(v3, 6) + v4
+        out[#out + 1] = string.char(band(rshift(n, 16), 0xFF))
+        if ch3 ~= "=" then out[#out + 1] = string.char(band(rshift(n, 8), 0xFF)) end
+        if ch4 ~= "=" then out[#out + 1] = string.char(band(n, 0xFF)) end
+        i = i + 4
+    end
+    return table.concat(out)
+end
+
+-- =========================================================
+-- 4. ОЧИСТКА ТЕКСТА, МАТЕМАТИКА И КОНФИГ
+-- =========================================================
+local function sanitizeInput(text)
+    if type(text) ~= "string" then return "" end
+    local s = text
+    s = string.gsub(s, "^\239\187\191", "")
+    s = string.gsub(s, "\226\128\139", "")
+    s = string.gsub(s, "\226\128\140", "")
+    s = string.gsub(s, "\226\128\141", "")
+    s = string.gsub(s, "\226\128\156", '"')
+    s = string.gsub(s, "\226\128\157", '"')
+    s = string.gsub(s, "\194\171", '"')
+    s = string.gsub(s, "\194\187", '"')
+    s = string.gsub(s, "^%s+", "")
+    s = string.gsub(s, "%s+$", "")
+    return s
+end
+
+local function clamp(val, minVal, maxVal)
+    if minVal and val < minVal then return minVal end
+    if maxVal and val > maxVal then return maxVal end
+    return val
+end
+
+local function round3(n)
+    return math.floor(n * 1000 + 0.5) / 1000
+end
+
+local function round2(n)
+    return math.floor(n * 100 + 0.5) / 100
+end
+
+local function wrapAngleDiff(fromAng, toAng)
+    return (toAng - fromAng + math.pi) % (2 * math.pi) - math.pi
+end
+
+local function coerceBool(val, fallback)
+    if type(val) == "boolean" then return val end
+    if type(val) == "string" then
+        local low = string.lower(val)
+        if low == "true" or low == "1" or low == "yes" or low == "on" then return true end
+        if low == "false" or low == "0" or low == "no" or low == "off" then return false end
+    elseif type(val) == "number" then
+        return val ~= 0
+    end
+    return fallback
+end
+
+local function applyConfigPatch(target, patch)
+    if type(patch) ~= "table" then return 0 end
+    local changed = 0
+    for _, meta in ipairs(FIELD_META) do
+        local key = meta.key
+        local raw = patch[key]
+        if raw ~= nil then
+            if meta.kind == "bool" then
+                target[key] = coerceBool(raw, target[key])
+                changed = changed + 1
+            elseif meta.kind == "number" then
+                local num = tonumber(raw)
+                if num then
+                    target[key] = clamp(num, meta.min, meta.max)
+                    changed = changed + 1
+                end
+            elseif meta.kind == "string" then
+                if type(raw) == "string" and #raw > 0 then
+                    target[key] = string.upper(string.sub(raw, 1, 16))
+                    changed = changed + 1
+                end
+            end
+        end
+    end
+    if type(patch.PlayMode) == "string" and isValidPlayMode(patch.PlayMode) then
+        target.PlayMode = patch.PlayMode
+        changed = changed + 1
+    end
+    target.MoveMode = "MoveTo"
+    return changed
+end
+
+local function buildConfigPayload()
+    local cfg = cloneTable(state.config)
+    cfg.MoveMode = "MoveTo"
+    return {
+        version = CONFIG_VERSION,
+        activeSlot = SINGLE_SLOT,
+        name = (type(state.name) == "string" and #state.name > 0) and state.name or DEFAULT_NAME,
+        author = type(state.author) == "string" and state.author or "",
+        config = cfg,
+    }
+end
+
+local function exportConfigJSON()
+    local ok, encoded = pcall(function()
+        return HttpService:JSONEncode(buildConfigPayload())
+    end)
+    if ok then return encoded end
+    return nil
+end
+
+local function exportAero6C()
+    local c = state.config
+    local nm = (type(state.name) == "string" and #state.name > 0) and state.name or DEFAULT_NAME
+    local jsonStr = string.format(
+        '{"c":{"lp":%s,"jc":%s,"rl":%s,"pl":%s,"si":%s,"mm":"MoveTo"},"n":%s}',
+        c.LoopPlayback and "true" or "false",
+        tostring(c.JumpCooldown),
+        tostring(c.RotationLerp),
+        tostring(c.PositionLerp),
+        tostring(c.SampleInterval),
+        HttpService:JSONEncode(nm)
+    )
+    local crc = crc32Bytes(jsonStr)
+    local packed = u32ToBytesBE(crc) .. jsonStr
+    return AERO_PREFIX .. base64Encode(packed)
+end
+
+local function saveConfigToDisk()
+    local encoded = exportConfigJSON()
+    if encoded then return safeWriteFile(CONFIG_FILE, encoded) end
+    return false
+end
+
+local function importConfigText(rawText)
+    local s = sanitizeInput(rawText)
+    if #s == 0 then
+        return false, "Поле пустое — вставьте AERO6C: или JSON"
+    end
+
+    local upperStart = string.upper(string.sub(s, 1, #AERO_PREFIX))
+    if upperStart == AERO_PREFIX then
+        local b64Part = string.sub(s, #AERO_PREFIX + 1)
+        local rawBytes, b64Err = base64Decode(b64Part)
+        if not rawBytes or #rawBytes < 5 then
+            return false, "Ошибка Base64: " .. tostring(b64Err or "код обрезан")
+        end
+        local storedCrc = bytesBEToU32(rawBytes, 1)
+        local jsonPart = string.sub(rawBytes, 5)
+        local calcCrc = crc32Bytes(jsonPart)
+        if storedCrc ~= calcCrc then
+            return false, string.format("Несовпадение CRC32 (%08x != %08x)", storedCrc or 0, calcCrc)
+        end
+        local okJson, parsed = pcall(function() return HttpService:JSONDecode(jsonPart) end)
+        if not okJson or type(parsed) ~= "table" or type(parsed.c) ~= "table" then
+            return false, "Повреждённый JSON внутри AERO6C"
+        end
+        local shortMap = {
+            LoopPlayback = parsed.c.lp,
+            JumpCooldown = parsed.c.jc,
+            RotationLerp = parsed.c.rl,
+            PositionLerp = parsed.c.pl,
+            SampleInterval = parsed.c.si,
+        }
+        applyConfigPatch(state.config, shortMap)
+        if type(parsed.n) == "string" and #parsed.n > 0 then
+            state.name = parsed.n
+        else
+            state.name = DEFAULT_NAME
+        end
+        state.activeSlot = SINGLE_SLOT
+        saveConfigToDisk()
+        return true, "Импорт AERO6C OK (" .. state.name .. ")"
+    end
+
+    if string.sub(s, 1, 1) == "{" then
+        local okJson, parsed = pcall(function() return HttpService:JSONDecode(s) end)
+        if not okJson or type(parsed) ~= "table" then
+            return false, "Ошибка синтаксиса JSON"
+        end
+        local cfgTable = (type(parsed.config) == "table") and parsed.config or parsed
+        local count = applyConfigPatch(state.config, cfgTable)
+        if count == 0 then
+            return false, "В JSON не найдены знакомые параметры v6"
+        end
+        if type(parsed.name) == "string" and #parsed.name > 0 then
+            state.name = parsed.name
+        elseif #state.name == 0 then
+            state.name = DEFAULT_NAME
+        end
+        if type(parsed.author) == "string" then
+            state.author = parsed.author
+        end
+        state.activeSlot = SINGLE_SLOT
+        saveConfigToDisk()
+        return true, string.format("Импорт JSON OK (%d пар., %s)", count, state.name)
+    end
+
+    return false, "Неизвестный формат (нужен AERO6C: или JSON)"
+end
+
+local function loadConfigFromDisk()
+    local content = safeReadFile(CONFIG_FILE)
+    if content and #content > 0 then
+        local ok = importConfigText(content)
+        return ok
+    end
+    return false
+end
+
+-- =========================================================
+-- 5. ХЕЛПЕРЫ ОБЪЕКТОВ, ПОИСКА PROMPT И УЛУЧШЕННЫЙ JSON МАРШРУТА
+-- =========================================================
+local function getCharacterParts()
+    local char = player.Character
+    if not char then return nil, nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hrp and hum and hum.Health > 0 then
+        return hrp, hum
+    end
+    return nil, nil
+end
+
+local function getHumanoidJumpVelocity(hum)
+    if not hum then return 50 end
+    if hum.UseJumpPower then
+        return (hum.JumpPower and hum.JumpPower > 0) and hum.JumpPower or 50
+    end
+    local jh = (hum.JumpHeight and hum.JumpHeight > 0) and hum.JumpHeight or 7.2
+    local g = workspace.Gravity or 196.2
+    return math.sqrt(2 * g * jh)
+end
+
+local function getPromptWorldPos(prompt)
+    if not prompt or not prompt.Parent then return nil end
+    local parent = prompt.Parent
+    if parent:IsA("BasePart") then
+        return parent.Position
+    elseif parent:IsA("Attachment") then
+        return parent.WorldPosition
+    elseif parent:IsA("Model") then
+        local ok, cf = pcall(function() return parent:GetPivot() end)
+        if ok and cf then return cf.Position end
+    end
+    return nil
+end
+
+local function getInstancePath(inst)
+    if not inst then return "" end
+    local parts = {}
+    local cur = inst
+    local depth = 0
+    while cur and cur ~= game and depth < 24 do
+        parts[#parts + 1] = cur.Name
+        cur = cur.Parent
+        depth = depth + 1
+    end
+    local rev = {}
+    for i = #parts, 1, -1 do
+        rev[#rev + 1] = parts[i]
+    end
+    return table.concat(rev, ".")
+end
+
+local function resolveInstancePath(pathStr)
+    if type(pathStr) ~= "string" or #pathStr == 0 then return nil end
+    local cur = game
+    for segment in string.gmatch(pathStr, "[^%.]+") do
+        if cur == game then
+            local ok, svc = pcall(function() return game:GetService(segment) end)
+            if ok and svc then
+                cur = svc
+            else
+                cur = cur:FindFirstChild(segment)
+            end
+        else
+            cur = cur:FindFirstChild(segment)
+        end
+        if not cur then return nil end
+    end
+    return cur
+end
+
+local function findBestPrompt(promptEvt, fallbackOrigin, maxRadius)
+    local origin = fallbackOrigin
+    if promptEvt.x and promptEvt.y and promptEvt.z then
+        origin = Vector3.new(promptEvt.x, promptEvt.y, promptEvt.z)
+    end
+    -- 1. Точный путь экземпляра
+    if promptEvt.path and #promptEvt.path > 0 then
+        local ok, inst = pcall(resolveInstancePath, promptEvt.path)
+        if ok and inst and inst:IsA("ProximityPrompt") and inst.Enabled then
+            local pos = getPromptWorldPos(inst)
+            if (not pos) or (not origin) or ((pos - origin).Magnitude <= maxRadius * 1.6) then
+                return inst
+            end
+        end
+    end
+    -- 2. Ближайший подходящий по тексту/дистанции
+    if not origin then return nil end
+    local bestPrompt = nil
+    local bestScore = maxRadius + 0.001
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("ProximityPrompt") and obj.Enabled then
+            local pos = getPromptWorldPos(obj)
+            if pos then
+                local d = (pos - origin).Magnitude
+                if d <= maxRadius then
+                    local score = d
+                    if promptEvt.act and #promptEvt.act > 0 and obj.ActionText == promptEvt.act then
+                        score = score - 2.5
+                    end
+                    if promptEvt.obj and #promptEvt.obj > 0 and obj.ObjectText == promptEvt.obj then
+                        score = score - 2.5
+                    end
+                    if score < bestScore then
+                        bestScore = score
+                        bestPrompt = obj
+                    end
+                end
+            end
+        end
+    end
+    return bestPrompt
+end
+
+local function triggerPromptObject(prompt, holdFallback)
+    if not prompt or not prompt.Parent then return false end
+    if type(fireproximityprompt) == "function" then
+        local ok = pcall(fireproximityprompt, prompt, holdFallback or 0)
+        if ok then return true end
+    end
+    local ok = pcall(function()
+        prompt:InputHoldBegin()
+        local dur = math.max(tonumber(prompt.HoldDuration) or 0, 0.05)
+        task.delay(dur, function()
+            pcall(function() prompt:InputHoldEnd() end)
+        end)
+    end)
+    return ok
+end
+
+-- Автоматическое восстановление vx, vy, vz и mx, mz для старых маршрутов
+local function reconstructMissingKinematics(samples)
+    local n = #samples
+    if n < 2 then return end
+    for i = 1, n do
+        local sp = samples[i]
+        local hasVel = (math.abs(sp.vx or 0) + math.abs(sp.vy or 0) + math.abs(sp.vz or 0)) > 0.001
+        if not hasVel then
+            local a = samples[math.max(1, i - 1)]
+            local b = samples[math.min(n, i + 1)]
+            local dt = b.t - a.t
+            if dt > 0.0005 then
+                sp.vx = (b.x - a.x) / dt
+                sp.vy = (b.y - a.y) / dt
+                sp.vz = (b.z - a.z) / dt
+            else
+                sp.vx, sp.vy, sp.vz = 0, 0, 0
+            end
+        end
+        if sp.mx == nil or sp.mz == nil then
+            local ws = (sp.ws and sp.ws > 1) and sp.ws or 16
+            local hSpeed = math.sqrt((sp.vx or 0) ^ 2 + (sp.vz or 0) ^ 2)
+            if hSpeed > 0.6 then
+                local scale = math.min(hSpeed / ws, 1)
+                sp.mx = ((sp.vx or 0) / hSpeed) * scale
+                sp.mz = ((sp.vz or 0) / hSpeed) * scale
+            else
+                sp.mx, sp.mz = 0, 0
+            end
+        end
+        if not sp.ws or sp.ws <= 0 then
+            sp.ws = 16
+        end
+    end
+end
+
+local function buildRouteTable(forExport)
+    local outSamples = {}
+    local source = state.samples
+    local minGap = 0
+    if forExport and state.config.ExportRateHz and state.config.ExportRateHz > 0 then
+        minGap = 1 / state.config.ExportRateHz
+    end
+    local lastT = -1e9
+    local yawOnly = forExport and state.config.ExportYawOnly
+    for i = 1, #source do
+        local sp = source[i]
+        local isSpecial = sp.j or sp.p
+        if isSpecial or (sp.t - lastT >= minGap - 0.0001) or i == 1 or i == #source then
+            local entry = {
+                t = round3(sp.t),
+                x = round3(sp.x),
+                y = round3(sp.y),
+                z = round3(sp.z),
+                yw = round3(sp.yw or 0),
+            }
+            if not yawOnly then
+                entry.pt = round3(sp.pt or 0)
+                entry.rl = round3(sp.rl or 0)
+                entry.vx = round2(sp.vx or 0)
+                entry.vy = round2(sp.vy or 0)
+                entry.vz = round2(sp.vz or 0)
+                entry.mx = round3(sp.mx or 0)
+                entry.mz = round3(sp.mz or 0)
+                entry.ws = round2(sp.ws or 16)
+                if sp.st then entry.st = sp.st end
+            end
+            if sp.j then entry.j = true end
+            if sp.p then entry.p = sp.p end
+            outSamples[#outSamples + 1] = entry
+            lastT = sp.t
+        end
+    end
+
+    local outJumps = {}
+    for _, j in ipairs(state.jumps) do
+        outJumps[#outJumps + 1] = {
+            t = round3(j.t),
+            x = round3(j.x or 0),
+            y = round3(j.y or 0),
+            z = round3(j.z or 0),
+            yv = round2(j.yv or 50),
+        }
+    end
+
+    local outPrompts = {}
+    for _, pr in ipairs(state.prompts) do
+        outPrompts[#outPrompts + 1] = {
+            t = round3(pr.t),
+            x = pr.x and round3(pr.x) or nil,
+            y = pr.y and round3(pr.y) or nil,
+            z = pr.z and round3(pr.z) or nil,
+            act = pr.act or "",
+            obj = pr.obj or "",
+            path = pr.path or "",
+            hold = round2(pr.hold or 0),
+        }
+    end
+
+    return {
+        version = CONFIG_VERSION,
+        slot = SINGLE_SLOT,
+        name = state.name,
+        samples = outSamples,
+        jumps = outJumps,
+        prompts = outPrompts,
+    }
+end
+
+local function saveRouteToDisk()
+    local ok, encoded = pcall(function()
+        return HttpService:JSONEncode(buildRouteTable(false))
+    end)
+    if ok then return safeWriteFile(ROUTE_FILE, encoded) end
+    return false
+end
+
+local function loadRouteFromText(rawText)
+    local s = sanitizeInput(rawText)
+    if #s == 0 then return false, "Пустой маршрут" end
+    local ok, parsed = pcall(function() return HttpService:JSONDecode(s) end)
+    if not ok or type(parsed) ~= "table" or type(parsed.samples) ~= "table" then
+        return false, "Неверный JSON маршрута"
+    end
+
+    local loadedSamples = {}
+    local legacyJumps = {}
+    local legacyPrompts = {}
+    local lastLegJumpT = -10
+    local jumpCd = state.config.JumpCooldown or 0.16
+
+    for _, sp in ipairs(parsed.samples) do
+        if type(sp) == "table" and tonumber(sp.x) and tonumber(sp.y) and tonumber(sp.z) then
+            local t = tonumber(sp.t) or 0
+            local item = {
+                t = t,
+                x = tonumber(sp.x),
+                y = tonumber(sp.y),
+                z = tonumber(sp.z),
+                yw = tonumber(sp.yw) or 0,
+                pt = tonumber(sp.pt) or 0,
+                rl = tonumber(sp.rl) or 0,
+                vx = tonumber(sp.vx) or 0,
+                vy = tonumber(sp.vy) or 0,
+                vz = tonumber(sp.vz) or 0,
+                mx = (sp.mx ~= nil) and tonumber(sp.mx) or nil,
+                mz = (sp.mz ~= nil) and tonumber(sp.mz) or nil,
+                ws = tonumber(sp.ws) or 16,
+                st = (type(sp.st) == "string") and sp.st or nil,
+                j = (sp.j == true) or nil,
+                p = (type(sp.p) == "string") and sp.p or nil,
+            }
+            loadedSamples[#loadedSamples + 1] = item
+            if sp.j == true and (t - lastLegJumpT >= jumpCd) then
+                legacyJumps[#legacyJumps + 1] = {
+                    t = t,
+                    x = item.x,
+                    y = item.y,
+                    z = item.z,
+                    yv = (item.vy and item.vy > 15) and item.vy or 50,
+                }
+                lastLegJumpT = t
+            end
+            if type(sp.p) == "string" then
+                legacyPrompts[#legacyPrompts + 1] = {
+                    t = t,
+                    x = item.x,
+                    y = item.y,
+                    z = item.z,
+                    act = sp.p,
+                    obj = "",
+                    path = "",
+                    hold = 0,
+                }
+            end
+        end
+    end
+
+    if #loadedSamples == 0 then
+        return false, "В маршруте 0 точек"
+    end
+
+    table.sort(loadedSamples, function(a, b) return a.t < b.t end)
+    reconstructMissingKinematics(loadedSamples)
+
+    local loadedJumps = {}
+    if type(parsed.jumps) == "table" and #parsed.jumps > 0 then
+        for _, j in ipairs(parsed.jumps) do
+            if type(j) == "table" and j.t ~= nil then
+                loadedJumps[#loadedJumps + 1] = {
+                    t = tonumber(j.t) or 0,
+                    x = tonumber(j.x) or 0,
+                    y = tonumber(j.y) or 0,
+                    z = tonumber(j.z) or 0,
+                    yv = tonumber(j.yv) or 50,
+                }
+            end
+        end
+        table.sort(loadedJumps, function(a, b) return a.t < b.t end)
+    else
+        loadedJumps = legacyJumps
+    end
+
+    local loadedPrompts = {}
+    if type(parsed.prompts) == "table" and #parsed.prompts > 0 then
+        for _, pr in ipairs(parsed.prompts) do
+            if type(pr) == "table" and pr.t ~= nil then
+                loadedPrompts[#loadedPrompts + 1] = {
+                    t = tonumber(pr.t) or 0,
+                    x = (pr.x ~= nil) and tonumber(pr.x) or nil,
+                    y = (pr.y ~= nil) and tonumber(pr.y) or nil,
+                    z = (pr.z ~= nil) and tonumber(pr.z) or nil,
+                    act = (type(pr.act) == "string") and pr.act or "",
+                    obj = (type(pr.obj) == "string") and pr.obj or "",
+                    path = (type(pr.path) == "string") and pr.path or "",
+                    hold = tonumber(pr.hold) or 0,
+                }
+            end
+        end
+        table.sort(loadedPrompts, function(a, b) return a.t < b.t end)
+    else
+        loadedPrompts = legacyPrompts
+    end
+
+    state.samples = loadedSamples
+    state.jumps = loadedJumps
+    state.prompts = loadedPrompts
+    saveRouteToDisk()
+    return true, string.format("Загружено: %d т. | %d пр. | %d E", #loadedSamples, #loadedJumps, #loadedPrompts)
+end
+
+local function loadRouteFromDisk()
+    local content = safeReadFile(ROUTE_FILE)
+    if content and #content > 0 then
+        local ok = loadRouteFromText(content)
+        return ok
+    end
+    return false
+end
+
+local function exportRouteJSON()
+    local ok, encoded = pcall(function()
+        return HttpService:JSONEncode(buildRouteTable(true))
+    end)
+    if ok then return encoded end
+    return nil
+end
+
+-- =========================================================
+-- 6. ТОЧНЫЙ ДВИЖОК ЗАПИСИ И ВОСПРОИЗВЕДЕНИЯ (HYBRID / MOVE / EXACT)
+-- =========================================================
+local function getEffectiveSampleInterval()
+    local cfg = state.config
+    local minByHz = (cfg.MaxSampleRateHz and cfg.MaxSampleRateHz > 0) and (1 / cfg.MaxSampleRateHz) or 0.008
+    return math.max(cfg.SampleInterval or 0.025, minByHz)
+end
+
+local function setStatus(text, isError)
+    state.statusText = text
+    if isError then
+        state.statusColor = Color3.fromRGB(244, 114, 114)
+    else
+        state.statusColor = Color3.fromRGB(116, 214, 152)
+    end
+    if ui.statusLabel then
+        ui.statusLabel.Text = text
+        ui.statusLabel.TextColor3 = state.statusColor
+    end
+end
+
+local function updateButtons()
+    if ui.recordBtn then
+        ui.recordBtn.Text = state.recording and "■ Стоп запись" or "● Запись"
+        ui.recordBtn.BackgroundColor3 = state.recording and Color3.fromRGB(185, 58, 58) or Color3.fromRGB(48, 54, 68)
+    end
+    if ui.playBtn then
+        ui.playBtn.Text = state.playing and "■ Стоп" or "▶ Старт"
+        ui.playBtn.BackgroundColor3 = state.playing and Color3.fromRGB(185, 58, 58) or Color3.fromRGB(44, 138, 92)
+    end
+    if ui.modeBtn then
+        local pm = state.config.PlayMode or "Hybrid"
+        ui.modeBtn.Text = "Режим: " .. (PLAY_MODE_LABELS[pm] or pm)
+        if pm == "Hybrid" then
+            ui.modeBtn.BackgroundColor3 = Color3.fromRGB(48, 98, 146)
+        elseif pm == "Move" then
+            ui.modeBtn.BackgroundColor3 = Color3.fromRGB(46, 122, 92)
+        else
+            ui.modeBtn.BackgroundColor3 = Color3.fromRGB(112, 74, 148)
+        end
+    end
+    if ui.loopBtn then
+        ui.loopBtn.Text = "Цикл: " .. (state.config.LoopPlayback and "ON" or "OFF")
+        ui.loopBtn.BackgroundColor3 = state.config.LoopPlayback and Color3.fromRGB(46, 108, 156) or Color3.fromRGB(46, 50, 62)
+    end
+    if ui.autoSaveBtn then
+        ui.autoSaveBtn.Text = "Автосохр.: " .. (state.config.AutoSaveOnStop and "ON" or "OFF")
+        ui.autoSaveBtn.BackgroundColor3 = state.config.AutoSaveOnStop and Color3.fromRGB(46, 108, 156) or Color3.fromRGB(46, 50, 62)
+    end
+    if ui.routeInfoLabel then
+        local dur = (#state.samples > 0) and state.samples[#state.samples].t or 0
+        ui.routeInfoLabel.Text = string.format(
+            "Slot1: %d т. | %.1fс | %d пр. | %d E",
+            #state.samples, dur, #state.jumps, #state.prompts
+        )
+    end
+end
+
+local function clearCharConns()
+    for i = #state.charConns, 1, -1 do
+        local c = state.charConns[i]
+        state.charConns[i] = nil
+        pcall(function() c:Disconnect() end)
+    end
+end
+
+local function restoreHumanoidState()
+    if state.savedHum and state.savedHum.Parent then
+        if state.origAutoRotate ~= nil then
+            pcall(function() state.savedHum.AutoRotate = state.origAutoRotate end)
+        end
+        if state.origWalkSpeed ~= nil then
+            pcall(function() state.savedHum.WalkSpeed = state.origWalkSpeed end)
+        end
+        pcall(function() state.savedHum:Move(Vector3.zero, false) end)
+    end
+    state.savedHum = nil
+    state.origAutoRotate = nil
+    state.origWalkSpeed = nil
+end
+
+local function appendSample(hrp, hum, elapsed, isJumpMark)
+    local rx, ry, rz = hrp.CFrame:ToEulerAnglesYXZ()
+    local vel = hrp.AssemblyLinearVelocity or Vector3.zero
+    local md = hum.MoveDirection or Vector3.zero
+    local stEnum = hum:GetState()
+    local stCode = STATE_TO_CODE[stEnum] or "Run"
+    state.samples[#state.samples + 1] = {
+        t = elapsed,
+        x = hrp.Position.X,
+        y = hrp.Position.Y,
+        z = hrp.Position.Z,
+        pt = rx,
+        yw = ry,
+        rl = rz,
+        vx = vel.X,
+        vy = vel.Y,
+        vz = vel.Z,
+        mx = md.X,
+        mz = md.Z,
+        ws = hum.WalkSpeed or 16,
+        st = stCode,
+        j = isJumpMark or nil,
+    }
+end
+
+local function recordJumpEvent(hrp, hum)
+    if not state.recording or not hrp or not hum then return end
+    local now = os.clock()
+    local elapsed = now - state.recStartTime
+    local cd = state.config.JumpCooldown or 0.16
+    if (now - state.lastRecJumpClock) < cd then
+        -- Обновим yv, если пик скорости прыжка проявился чуть позже
+        if state.lastRecJumpIdx and (now - state.lastRecJumpClock) <= 0.12 then
+            local j = state.jumps[state.lastRecJumpIdx]
+            if j then
+                local curVy = (hrp.AssemblyLinearVelocity and hrp.AssemblyLinearVelocity.Y) or 0
+                if curVy > j.yv then j.yv = curVy end
+            end
+        end
+        return
+    end
+    state.lastRecJumpClock = now
+    local baseJp = getHumanoidJumpVelocity(hum)
+    local curVy = (hrp.AssemblyLinearVelocity and hrp.AssemblyLinearVelocity.Y) or 0
+    local idx = #state.jumps + 1
+    state.jumps[idx] = {
+        t = elapsed,
+        x = hrp.Position.X,
+        y = hrp.Position.Y,
+        z = hrp.Position.Z,
+        yv = math.max(curVy, baseJp, 35),
+    }
+    state.lastRecJumpIdx = idx
+    appendSample(hrp, hum, elapsed, true)
+
+    -- Подправим yv через 0.04с, чтобы поймать точную вертикальную скорость толчка
+    task.delay(0.04, function()
+        if state.recording and state.jumps[idx] then
+            local cHrp = getCharacterParts()
+            if cHrp then
+                local vy = (cHrp.AssemblyLinearVelocity and cHrp.AssemblyLinearVelocity.Y) or 0
+                if vy > state.jumps[idx].yv then
+                    state.jumps[idx].yv = vy
+                end
+            end
+        end
+    end)
+end
+
+local function bindRecordingCharacter(char)
+    clearCharConns()
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart") or char:WaitForChild("HumanoidRootPart", 3)
+    local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 3)
+    if not hrp or not hum then return end
+
+    state.charConns[#state.charConns + 1] = hum.StateChanged:Connect(function(_, newState)
+        if state.recording and newState == Enum.HumanoidStateType.Jumping then
+            recordJumpEvent(hrp, hum)
+        end
+    end)
+    state.charConns[#state.charConns + 1] = hum.Jumping:Connect(function(active)
+        if state.recording and active then
+            recordJumpEvent(hrp, hum)
+        end
+    end)
+end
+
+local function stopRecording()
+    if state.recConn then
+        state.recConn:Disconnect()
+        state.recConn = nil
+    end
+    if state.promptConn then
+        state.promptConn:Disconnect()
+        state.promptConn = nil
+    end
+    clearCharConns()
+    if state.recording then
+        -- Дописываем точную финальную точку остановки
+        local hrp, hum = getCharacterParts()
+        if hrp and hum and #state.samples > 0 then
+            local elapsed = os.clock() - state.recStartTime
+            if elapsed > state.samples[#state.samples].t + 0.002 then
+                appendSample(hrp, hum, elapsed, false)
+            end
+        end
+        state.recording = false
+        if state.config.AutoSaveOnStop and #state.samples > 0 then
+            local saved = saveRouteToDisk()
+            if saved then
+                setStatus(string.format("Сохранено: %d т. | %d пр. | %d E", #state.samples, #state.jumps, #state.prompts), false)
+            else
+                setStatus(string.format("В памяти: %d т. | %d пр. | %d E", #state.samples, #state.jumps, #state.prompts), false)
+            end
+        else
+            setStatus(string.format("Стоп запись: %d т. | %d пр.", #state.samples, #state.jumps), false)
+        end
+    end
+    updateButtons()
+end
+
+local function stopPlayback()
+    if state.playConn then
+        state.playConn:Disconnect()
+        state.playConn = nil
+    end
+    if state.playing then
+        state.playing = false
+        state.playPhase = "idle"
+        state.alignStuckPos = nil
+        restoreHumanoidState()
+    end
+    updateButtons()
+end
+
+local function startRecording()
+    stopPlayback()
+    stopRecording()
+
+    local hrp, hum = getCharacterParts()
+    if not hrp or not hum then
+        setStatus("Персонаж не найден", true)
+        return
+    end
+
+    state.samples = {}
+    state.jumps = {}
+    state.prompts = {}
+    state.recording = true
+    state.recStartTime = os.clock()
+    state.lastSampleClock = state.recStartTime
+    state.lastRecJumpClock = -10
+    state.lastRecJumpIdx = nil
+
+    -- Первая точка t = 0
+    appendSample(hrp, hum, 0, false)
+
+    bindRecordingCharacter(player.Character)
+
+    -- События ProximityPrompt с точными координатами и путём объекта
+    state.promptConn = ProximityPromptService.PromptTriggered:Connect(function(prompt, triggeringPlayer)
+        if not state.recording or triggeringPlayer ~= player or not prompt then return end
+        local cHrp = getCharacterParts()
+        local pos = getPromptWorldPos(prompt) or (cHrp and cHrp.Position)
+        state.prompts[#state.prompts + 1] = {
+            t = os.clock() - state.recStartTime,
+            x = pos and pos.X or nil,
+            y = pos and pos.Y or nil,
+            z = pos and pos.Z or nil,
+            act = prompt.ActionText or "",
+            obj = prompt.ObjectText or "",
+            path = getInstancePath(prompt),
+            hold = prompt.HoldDuration or 0,
+        }
+    end)
+
+    state.recConn = RunService.Heartbeat:Connect(function()
+        if not state.recording then return end
+        local cHrp, cHum = getCharacterParts()
+        if not cHrp or not cHum then return end
+        local now = os.clock()
+        local interval = getEffectiveSampleInterval()
+        if (now - state.lastSampleClock) >= interval then
+            -- Сдвигаем сетку ровно на interval (без потери остатка, но с защитой от лагов)
+            state.lastSampleClock = state.lastSampleClock + interval
+            if (now - state.lastSampleClock) > (interval * 2) then
+                state.lastSampleClock = now
+            end
+            appendSample(cHrp, cHum, now - state.recStartTime, false)
+            if ui.routeInfoLabel and (#state.samples % 8 == 0) then
+                ui.routeInfoLabel.Text = string.format(
+                    "Запись: %d т. | %.1fс | %d пр. | %d E",
+                    #state.samples, now - state.recStartTime, #state.jumps, #state.prompts
+                )
+            end
+        end
+    end)
+
+    setStatus("Идёт точная запись маршрута...", false)
+    updateButtons()
+end
+
+-- Быстрый бинарный поиск и плавная интерполяция
+local function sampleAtTime(samples, t)
+    local n = #samples
+    if n == 0 then return nil end
+    if n == 1 or t <= samples[1].t then return samples[1] end
+    if t >= samples[n].t then return samples[n] end
+
+    local lo, hi = 1, n
+    while hi - lo > 1 do
+        local mid = math.floor((lo + hi) * 0.5)
+        if samples[mid].t <= t then
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    local a = samples[lo]
+    local b = samples[hi]
+    local span = b.t - a.t
+    local alpha = (span > 0.0001) and clamp((t - a.t) / span, 0, 1) or 0
+    local dyaw = wrapAngleDiff(a.yw or 0, b.yw or 0)
+    local dpt = wrapAngleDiff(a.pt or 0, b.pt or 0)
+    local drl = wrapAngleDiff(a.rl or 0, b.rl or 0)
+    return {
+        t = t,
+        x = a.x + (b.x - a.x) * alpha,
+        y = a.y + (b.y - a.y) * alpha,
+        z = a.z + (b.z - a.z) * alpha,
+        yw = (a.yw or 0) + dyaw * alpha,
+        pt = (a.pt or 0) + dpt * alpha,
+        rl = (a.rl or 0) + drl * alpha,
+        vx = (a.vx or 0) + ((b.vx or 0) - (a.vx or 0)) * alpha,
+        vy = (a.vy or 0) + ((b.vy or 0) - (a.vy or 0)) * alpha,
+        vz = (a.vz or 0) + ((b.vz or 0) - (a.vz or 0)) * alpha,
+        mx = (a.mx or 0) + ((b.mx or 0) - (a.mx or 0)) * alpha,
+        mz = (a.mz or 0) + ((b.mz or 0) - (a.mz or 0)) * alpha,
+        ws = (a.ws or 16) + ((b.ws or 16) - (a.ws or 16)) * alpha,
+        st = (alpha < 0.5) and (a.st or "Run") or (b.st or "Run"),
+    }
+end
+
+local function beginPlayCycle(hrp, hum)
+    local now = os.clock()
+    local first = state.samples[1]
+    local startPos = Vector3.new(first.x, first.y, first.z)
+    local horizDist = Vector3.new(startPos.X - hrp.Position.X, 0, startPos.Z - hrp.Position.Z).Magnitude
+    local pm = state.config.PlayMode or "Hybrid"
+
+    state.jumpIndex = 1
+    state.promptIndex = 1
+    state.lastJumpClock = -10
+    state.lastGroundedClock = (hum.FloorMaterial ~= Enum.Material.Air) and now or -10
+    state.lastPromptTime = {}
+    state.lastDrift = horizDist
+    state.lastPlayTick = now
+
+    if pm == "Exact" then
+        if state.config.AutoAlignStart and horizDist > 0.25 and horizDist <= (state.config.AlignStartMaxDist or 45) then
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            hrp.CFrame = CFrame.new(startPos) * CFrame.fromEulerAnglesYXZ(first.pt or 0, first.yw or 0, first.rl or 0)
+        end
+        state.playPhase = "playing"
+        state.playStartClock = now
+        state.playTime = 0
+        return
+    end
+
+    if state.config.AutoAlignStart and horizDist > 0.8 and horizDist <= (state.config.AlignStartMaxDist or 45) then
+        state.playPhase = "aligning"
+        state.alignStartClock = now
+        state.alignStuckPos = hrp.Position
+        state.alignStuckClock = now
+    else
+        state.playPhase = "playing"
+        state.playStartClock = now
+        state.playTime = 0
+    end
+end
+
+local function startPlayback()
+    stopRecording()
+    stopPlayback()
+
+    if #state.samples == 0 then
+        setStatus("Slot1 пуст — сначала запиши маршрут", true)
+        return
+    end
+    local hrp, hum = getCharacterParts()
+    if not hrp or not hum then
+        setStatus("Персонаж не найден", true)
+        return
+    end
+
+    state.playing = true
+    state.savedHum = hum
+    state.origAutoRotate = hum.AutoRotate
+    state.origWalkSpeed = hum.WalkSpeed
+    state.lastStatusClock = 0
+
+    local totalDuration = math.max(state.samples[#state.samples].t, 0.01)
+    beginPlayCycle(hrp, hum)
+
+    state.playConn = RunService.Heartbeat:Connect(function()
+        if not state.playing then return end
+        local cHrp, cHum = getCharacterParts()
+        if not cHrp or not cHum then return end
+        if state.savedHum ~= cHum then
+            state.savedHum = cHum
+            state.origAutoRotate = cHum.AutoRotate
+            state.origWalkSpeed = cHum.WalkSpeed
+        end
+
+        local cfg = state.config
+        local pm = cfg.PlayMode or "Hybrid"
+        local now = os.clock()
+        local rawDt = now - state.lastPlayTick
+        state.lastPlayTick = now
+        local dt = clamp(rawDt, 1 / 240, cfg.MaxStepDt or 0.1)
+
+        -- Щит от фризов: при подвисании сдвигаем часы, чтобы не телепортило вперёд
+        if rawDt > 0.25 and state.playPhase == "playing" then
+            state.playStartClock = state.playStartClock + (rawDt - 0.05)
+        end
+
+        -- Трекинг касания земли для coyote-time прыжков
+        if cHum.FloorMaterial ~= Enum.Material.Air then
+            state.lastGroundedClock = now
+        end
+
+        -- Фаза 1: плавный подход к стартовой точке
+        if state.playPhase == "aligning" then
+            local first = state.samples[1]
+            local targetPos = Vector3.new(first.x, first.y, first.z)
+            local toStart = Vector3.new(targetPos.X - cHrp.Position.X, 0, targetPos.Z - cHrp.Position.Z)
+            local dist = toStart.Magnitude
+            local elapsedAlign = now - state.alignStartClock
+
+            if dist <= 0.65 or elapsedAlign >= 6.0 then
+                cHum:Move(Vector3.zero, false)
+                if pm == "Hybrid" and dist <= 2.5 and dist > 0.25 then
+                    cHrp.CFrame = CFrame.new(targetPos.X, cHrp.Position.Y, targetPos.Z) * CFrame.Angles(0, first.yw or 0, 0)
+                end
+                state.playPhase = "playing"
+                state.playStartClock = now
+                state.playTime = 0
+                return
+            end
+
+            if not cHum.AutoRotate then cHum.AutoRotate = true end
+            cHum:Move(toStart.Unit, false)
+
+            -- Если упёрлись в ступеньку при подходе — аккуратно перепрыгнём
+            if state.alignStuckPos and (now - state.alignStuckClock) >= 0.6 then
+                if (cHrp.Position - state.alignStuckPos).Magnitude < 0.45 and cHum.FloorMaterial ~= Enum.Material.Air then
+                    cHum.Jump = true
+                end
+                state.alignStuckPos = cHrp.Position
+                state.alignStuckClock = now
+            end
+
+            if (now - state.lastStatusClock) >= 0.1 then
+                state.lastStatusClock = now
+                setStatus(string.format("Подход к старту: %.1f ст.", dist), false)
+            end
+            return
+        end
+
+        -- Фаза 2: точное воспроизведение по реальному os.clock()
+        state.playTime = now - state.playStartClock
+        if state.playTime >= totalDuration then
+            if cfg.LoopPlayback then
+                beginPlayCycle(cHrp, cHum)
+                return
+            else
+                cHum:Move(Vector3.zero, false)
+                stopPlayback()
+                setStatus("Воспроизведение завершено", false)
+                return
+            end
+        end
+
+        local curr = sampleAtTime(state.samples, state.playTime)
+        if not curr then return end
+
+        local lookAheadSec = clamp(cfg.MoveToLookahead or 0.06, 0, 0.35)
+        local ahead = sampleAtTime(state.samples, math.min(state.playTime + lookAheadSec, totalDuration)) or curr
+
+        -- Синхронизация WalkSpeed (опционально, по умолчанию выкл.)
+        if cfg.MatchWalkSpeed and curr.ws and curr.ws > 1 then
+            if math.abs(cHum.WalkSpeed - curr.ws) > 0.25 then
+                cHum.WalkSpeed = curr.ws
+            end
+        end
+
+        -- 2A) Прыжки (ожидание приземления + coyote-time, не теряют ни одного прыжка!)
+        local lateTol = cfg.JumpLateTolerance or 0.30
+        local coyote = cfg.JumpCoyoteTime or 0.15
+        local jumpCd = cfg.JumpCooldown or 0.16
+        while state.jumpIndex <= #state.jumps do
+            local j = state.jumps[state.jumpIndex]
+            if state.playTime < j.t then
+                break
+            elseif (state.playTime - j.t) > lateTol then
+                state.jumpIndex = state.jumpIndex + 1
+            else
+                if pm == "Exact" then
+                    if (now - state.lastJumpClock) >= jumpCd then
+                        state.lastJumpClock = now
+                        pcall(function()
+                            cHum.Jump = true
+                            cHum:ChangeState(Enum.HumanoidStateType.Jumping)
+                        end)
+                    end
+                    state.jumpIndex = state.jumpIndex + 1
+                else
+                    local curVy = (cHrp.AssemblyLinearVelocity and cHrp.AssemblyLinearVelocity.Y) or 0
+                    local onGround = (cHum.FloorMaterial ~= Enum.Material.Air)
+                    local inCoyote = (now - state.lastGroundedClock) <= coyote
+                    local nearFlatTakeoff = (math.abs(curVy) < 3.0 and math.abs(cHrp.Position.Y - (j.y or cHrp.Position.Y)) < 1.5)
+                    if (onGround or inCoyote or nearFlatTakeoff) and (now - state.lastJumpClock) >= jumpCd then
+                        state.lastJumpClock = now
+                        state.lastGroundedClock = -10
+                        cHum.Jump = true
+                        pcall(function() cHum:ChangeState(Enum.HumanoidStateType.Jumping) end)
+                        if cfg.EnforceJumpVelocity then
+                            local v = cHrp.AssemblyLinearVelocity or Vector3.zero
+                            local jp = getHumanoidJumpVelocity(cHum)
+                            local targetYv = clamp((j.yv and j.yv > 12) and j.yv or jp, jp * 0.8, jp * 1.15)
+                            if v.Y < targetYv * 0.72 then
+                                cHrp.AssemblyLinearVelocity = Vector3.new(v.X, targetYv, v.Z)
+                            end
+                        end
+                        state.jumpIndex = state.jumpIndex + 1
+                    end
+                    break
+                end
+            end
+        end
+
+        -- 2B) Точный запуск ProximityPrompt
+        local dedupe = cfg.PromptDedupeWindow or 0.35
+        while state.promptIndex <= #state.prompts and state.prompts[state.promptIndex].t <= state.playTime do
+            local prEvt = state.prompts[state.promptIndex]
+            local key = (prEvt.path and #prEvt.path > 0) and prEvt.path or (prEvt.act or "__any")
+            if not state.lastPromptTime[key] or (now - state.lastPromptTime[key]) >= dedupe then
+                local promptObj = findBestPrompt(prEvt, cHrp.Position, cfg.PromptSearchRadius or 18)
+                if promptObj then
+                    state.lastPromptTime[key] = now
+                    triggerPromptObject(promptObj, prEvt.hold)
+                end
+            end
+            state.promptIndex = state.promptIndex + 1
+        end
+
+        -- 2C) Выполнение движения
+        local targetPos = Vector3.new(curr.x, curr.y, curr.z)
+        local targetVel = Vector3.new(curr.vx or 0, curr.vy or 0, curr.vz or 0)
+        local errVec = targetPos - cHrp.Position
+        local errXZ = Vector3.new(errVec.X, 0, errVec.Z)
+        local errDist = errXZ.Magnitude
+        local fullDist = errVec.Magnitude
+        state.lastDrift = fullDist
+
+        local recInput = Vector3.new(curr.mx or 0, 0, curr.mz or 0)
+        local aheadInput = Vector3.new(ahead.mx or 0, 0, ahead.mz or 0)
+        if recInput.Magnitude < 0.01 and cfg.UseVelocityFeedforward then
+            local hSpd = Vector3.new(targetVel.X, 0, targetVel.Z).Magnitude
+            if hSpd > 0.8 then
+                local ws = (curr.ws and curr.ws > 1) and curr.ws or 16
+                recInput = Vector3.new(targetVel.X / hSpd, 0, targetVel.Z / hSpd) * math.min(hSpd / ws, 1)
+            end
+        end
+
+        if pm == "Exact" then
+            -- Режим 1:1 (Exact CFrame + Velocity + живая анимация ног)
+            if cHum.AutoRotate then cHum.AutoRotate = false end
+            cHrp.AssemblyAngularVelocity = Vector3.zero
+            cHrp.AssemblyLinearVelocity = targetVel
+            cHrp.CFrame = CFrame.new(targetPos) * CFrame.fromEulerAnglesYXZ(curr.pt or 0, curr.yw or 0, curr.rl or 0)
+            cHum:Move(recInput, false)
+        else
+            -- Режимы "Живой" (Move) и "Точный+" (Hybrid)
+            -- Определяем кривизну поворота: на углах не заглядываем вперёд!
+            local baseDir = recInput
+            if lookAheadSec > 0.005 and recInput.Magnitude > 0.15 and aheadInput.Magnitude > 0.15 then
+                local dotTurn = recInput.Unit:Dot(aheadInput.Unit)
+                if dotTurn > 0.85 then
+                    local blend = clamp((dotTurn - 0.85) / 0.15, 0, 1) * 0.22
+                    local mixed = recInput * (1 - blend) + aheadInput * blend
+                    if mixed.Magnitude > 0.01 then
+                        baseDir = (mixed.Magnitude > 1) and mixed.Unit or mixed
+                    end
+                end
+            end
+
+            local catchupDist = cfg.MoveToCatchupDist or 1.25
+            local stopDist = cfg.MoveToStopDist or 0.16
+            local gain = cfg.TrackGain or 1.9
+            local moveVec = Vector3.zero
+
+            if errDist > catchupDist then
+                -- Сильное отставание: бежим прямо к текущей точке (не режем угол к далёкой)
+                moveVec = errXZ.Unit
+            elseif baseDir.Magnitude > 0.08 then
+                -- Замкнутый контур: записанный ввод + коррекция отклонения от линии
+                local isAir = (curr.st == "Jmp" or curr.st == "Air" or cHum.FloorMaterial == Enum.Material.Air)
+                local activeGain = isAir and (gain * 0.72) or gain
+                local combined = baseDir + errXZ * activeGain
+                if combined.Magnitude > 1 then
+                    moveVec = combined.Unit
+                elseif combined.Magnitude > 0.05 then
+                    moveVec = combined
+                else
+                    moveVec = Vector3.zero
+                end
+            elseif errDist > stopDist then
+                -- На записи была пауза, но мы чуть не дошли — мягко встаём на точку
+                moveVec = errXZ.Unit * clamp(errDist / 0.65, 0.22, 0.85)
+            else
+                moveVec = Vector3.zero
+            end
+
+            cHum:Move(moveVec, false)
+
+            -- Умный поворот корпуса: на прямых AutoRotate, при паузе или стрейфе — плавный Yaw
+            local targetYaw = curr.yw or 0
+            local _, curYaw = cHrp.CFrame:ToEulerAnglesYXZ()
+            local fwd = Vector3.new(-math.sin(targetYaw), 0, -math.cos(targetYaw))
+            local isStrafe = (moveVec.Magnitude > 0.2) and (fwd:Dot(moveVec.Unit) < 0.55)
+            local rotScale = clamp(dt * 60, 0.1, 4.0)
+            local rotAlpha = 1 - math.pow(1 - clamp(cfg.RotationLerp or 0.28, 0.05, 1), rotScale)
+
+            if (baseDir.Magnitude <= 0.08 and math.abs(wrapAngleDiff(curYaw, targetYaw)) > 0.05) or isStrafe then
+                if cHum.AutoRotate then cHum.AutoRotate = false end
+                local nextYaw = curYaw + wrapAngleDiff(curYaw, targetYaw) * rotAlpha
+                cHrp.CFrame = CFrame.new(cHrp.Position) * CFrame.Angles(0, nextYaw, 0)
+            else
+                if not cHum.AutoRotate then cHum.AutoRotate = true end
+            end
+
+            -- Аварийный Snap (если включён вручную)
+            if cfg.SnapInMoveTo and fullDist >= (cfg.SnapDistanceThreshold or 8) then
+                cHrp.AssemblyAngularVelocity = Vector3.zero
+                cHrp.AssemblyLinearVelocity = targetVel
+                cHrp.CFrame = CFrame.new(targetPos) * CFrame.Angles(0, targetYaw, 0)
+            elseif pm == "Hybrid" then
+                -- Мягкая микро-доводка в режиме "Точный+": CFrame не трогается, пока дрейф <= SoftSyncStart
+                local softStart = cfg.SoftSyncStart or 0.65
+                local errY = targetPos.Y - cHrp.Position.Y
+                local airborneSync = (curr.st == "Jmp" or curr.st == "Air") and math.abs(errY) > 1.5
+                local bigVertical = math.abs(errY) > 2.2
+
+                if errDist > softStart or airborneSync or bigVertical then
+                    local posAlpha = 1 - math.pow(1 - clamp(cfg.PositionLerp or 0.24, 0.05, 0.8), rotScale)
+                    local newX = cHrp.Position.X
+                    local newY = cHrp.Position.Y
+                    local newZ = cHrp.Position.Z
+
+                    if errDist > softStart then
+                        -- Сдвигаем только лишнюю часть отклонения за пределами softStart
+                        local excess = (errDist - softStart) / errDist
+                        newX = newX + errXZ.X * excess * posAlpha
+                        newZ = newZ + errXZ.Z * excess * posAlpha
+                    end
+                    if airborneSync or bigVertical then
+                        newY = newY + errY * posAlpha
+                    end
+
+                    local _, liveYaw = cHrp.CFrame:ToEulerAnglesYXZ()
+                    cHrp.CFrame = CFrame.new(newX, newY, newZ) * CFrame.Angles(0, liveYaw, 0)
+                end
+            end
+        end
+
+        -- Живой индикатор точности в статус-баре
+        if (now - state.lastStatusClock) >= 0.12 then
+            state.lastStatusClock = now
+            local shortName = (pm == "Hybrid" and "Точный+") or (pm == "Move" and "Живой") or "1:1"
+            setStatus(string.format(
+                "▶ %s | %.1f/%.1fс | Δ%.2f ст. | Пр.%d/%d",
+                shortName, state.playTime, totalDuration, state.lastDrift, math.max(0, state.jumpIndex - 1), #state.jumps
+            ), false)
+        end
+    end)
+
+    setStatus("Запущено: " .. (PLAY_MODE_LABELS[state.config.PlayMode] or state.config.PlayMode), false)
+    updateButtons()
+end
+
+-- =========================================================
+-- 7. КОМПАКТНЫЙ ТЁМНЫЙ МОБИЛЬНЫЙ ИНТЕРФЕЙС + QUICK-HIDE
+-- =========================================================
+local function addCorner(inst, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 8)
+    c.Parent = inst
+    return c
+end
+
+local function addStroke(inst, color, thickness)
+    local st = Instance.new("UIStroke")
+    st.Color = color or Color3.fromRGB(58, 66, 84)
+    st.Thickness = thickness or 1
+    st.Parent = inst
+    return st
+end
+
+local function makeButton(parent, text, size, pos, bgColor)
+    local b = Instance.new("TextButton")
+    b.Size = size
+    b.Position = pos or UDim2.new(0, 0, 0, 0)
+    b.BackgroundColor3 = bgColor or Color3.fromRGB(46, 52, 66)
+    b.BorderSizePixel = 0
+    b.Text = text
+    b.TextColor3 = Color3.fromRGB(238, 242, 248)
+    b.TextSize = 12
+    b.Font = Enum.Font.GothamSemibold
+    b.AutoButtonColor = true
+    b.Parent = parent
+    addCorner(b, 7)
+    return b
+end
+
+-- Перетаскивание с защитой от случайного клика (для плавающей кнопки AR)
+local function makeDraggable(dragHandle, targetFrame, onTapOnly)
+    local dragging = false
+    local dragInput = nil
+    local dragStart = nil
+    local startPos = nil
+    local movedDist = 0
+
+    dragHandle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = targetFrame.Position
+            movedDist = 0
+            local endConn
+            endConn = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
+                    dragging = false
+                    if endConn then
+                        endConn:Disconnect()
+                        endConn = nil
+                    end
+                    if onTapOnly and movedDist < 7 then
+                        onTapOnly()
+                    end
+                end
+            end)
+        end
+    end)
+
+    dragHandle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+
+    local moveConn = UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging and dragStart and startPos then
+            local delta = input.Position - dragStart
+            movedDist = math.max(movedDist, delta.Magnitude)
+            targetFrame.Position = UDim2.new(
+                startPos.X.Scale,
+                startPos.X.Offset + delta.X,
+                startPos.Y.Scale,
+                startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+    ui.dragConns[#ui.dragConns + 1] = moveConn
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = UI_NAME
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = guiParent
+
+-- Плавающая кнопка быстрого скрытия / показа (AR)
+local togglePill = Instance.new("TextButton")
+togglePill.Name = "TogglePill"
+togglePill.Size = UDim2.new(0, 44, 0, 44)
+togglePill.Position = UDim2.new(0, 14, 0.45, 0)
+togglePill.BackgroundColor3 = Color3.fromRGB(22, 26, 36)
+togglePill.BorderSizePixel = 0
+togglePill.Text = "AR"
+togglePill.TextColor3 = Color3.fromRGB(116, 214, 152)
+togglePill.TextSize = 13
+togglePill.Font = Enum.Font.GothamBold
+togglePill.Parent = screenGui
+addCorner(togglePill, 22)
+addStroke(togglePill, Color3.fromRGB(64, 118, 92), 1.5)
+
+-- Основное компактное окно (под телефон)
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = UDim2.new(0, 310, 0, 358)
+mainFrame.Position = UDim2.new(0.5, -155, 0.5, -179)
+mainFrame.BackgroundColor3 = Color3.fromRGB(18, 21, 29)
+mainFrame.BorderSizePixel = 0
+mainFrame.Parent = screenGui
+addCorner(mainFrame, 12)
+addStroke(mainFrame, Color3.fromRGB(52, 60, 78), 1.2)
+
+local function togglePanel()
+    state.panelVisible = not state.panelVisible
+    mainFrame.Visible = state.panelVisible
+end
+
+makeDraggable(togglePill, togglePill, togglePanel)
+
+-- Заголовок
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 36)
+header.BackgroundColor3 = Color3.fromRGB(24, 28, 39)
+header.BorderSizePixel = 0
+header.Parent = mainFrame
+addCorner(header, 12)
+makeDraggable(header, mainFrame)
+
+local headerFix = Instance.new("Frame")
+headerFix.Size = UDim2.new(1, 0, 0, 12)
+headerFix.Position = UDim2.new(0, 0, 1, -12)
+headerFix.BackgroundColor3 = Color3.fromRGB(24, 28, 39)
+headerFix.BorderSizePixel = 0
+headerFix.Parent = header
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Size = UDim2.new(1, -78, 1, 0)
+titleLbl.Position = UDim2.new(0, 12, 0, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "Aero Route v6.2 • " .. DEFAULT_NAME
+titleLbl.TextColor3 = Color3.fromRGB(238, 242, 248)
+titleLbl.TextSize = 13
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.Parent = header
+
+local hideBtn = makeButton(header, "—", UDim2.new(0, 28, 0, 24), UDim2.new(1, -64, 0, 6), Color3.fromRGB(40, 46, 60))
+local closeBtn = makeButton(header, "×", UDim2.new(0, 28, 0, 24), UDim2.new(1, -32, 0, 6), Color3.fromRGB(130, 48, 52))
+
+-- Статус-бар с точностью Δ
+local statusLbl = Instance.new("TextLabel")
+statusLbl.Size = UDim2.new(1, -20, 0, 22)
+statusLbl.Position = UDim2.new(0, 10, 0, 40)
+statusLbl.BackgroundColor3 = Color3.fromRGB(26, 30, 42)
+statusLbl.BorderSizePixel = 0
+statusLbl.Text = state.statusText
+statusLbl.TextColor3 = state.statusColor
+statusLbl.TextSize = 10
+statusLbl.Font = Enum.Font.GothamMedium
+statusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+statusLbl.Parent = mainFrame
+addCorner(statusLbl, 6)
+ui.statusLabel = statusLbl
+
+-- Вкладки
+local tabBar = Instance.new("Frame")
+tabBar.Size = UDim2.new(1, -20, 0, 28)
+tabBar.Position = UDim2.new(0, 10, 0, 67)
+tabBar.BackgroundTransparency = 1
+tabBar.Parent = mainFrame
+
+local tabMainBtn = makeButton(tabBar, "Управление", UDim2.new(0.5, -3, 1, 0), UDim2.new(0, 0, 0, 0), Color3.fromRGB(54, 96, 138))
+local tabCfgBtn = makeButton(tabBar, string.format("Конфиг (%d)", #FIELD_META), UDim2.new(0.5, -3, 1, 0), UDim2.new(0.5, 3, 0, 0), Color3.fromRGB(34, 39, 52))
+
+local mainPage = Instance.new("Frame")
+mainPage.Size = UDim2.new(1, -20, 1, -106)
+mainPage.Position = UDim2.new(0, 10, 0, 100)
+mainPage.BackgroundTransparency = 1
+mainPage.Parent = mainFrame
+
+local cfgPage = Instance.new("Frame")
+cfgPage.Size = UDim2.new(1, -20, 1, -106)
+cfgPage.Position = UDim2.new(0, 10, 0, 100)
+cfgPage.BackgroundTransparency = 1
+cfgPage.Visible = false
+cfgPage.Parent = mainFrame
+
+-- === Вкладка 1: Управление ===
+local routeInfoLbl = Instance.new("TextLabel")
+routeInfoLbl.Size = UDim2.new(1, 0, 0, 18)
+routeInfoLbl.BackgroundTransparency = 1
+routeInfoLbl.Text = "Slot1: 0 т. | 0.0с | 0 пр. | 0 E"
+routeInfoLbl.TextColor3 = Color3.fromRGB(168, 178, 198)
+routeInfoLbl.TextSize = 11
+routeInfoLbl.Font = Enum.Font.Gotham
+routeInfoLbl.TextXAlignment = Enum.TextXAlignment.Left
+routeInfoLbl.Parent = mainPage
+ui.routeInfoLabel = routeInfoLbl
+
+local modeBtn = makeButton(mainPage, "Режим: Точный+ (Move+)", UDim2.new(1, 0, 0, 28), UDim2.new(0, 0, 0, 22), Color3.fromRGB(48, 98, 146))
+ui.modeBtn = modeBtn
+
+local recordBtn = makeButton(mainPage, "● Запись", UDim2.new(0.5, -4, 0, 38), UDim2.new(0, 0, 0, 56), Color3.fromRGB(48, 54, 68))
+local playBtn = makeButton(mainPage, "▶ Старт", UDim2.new(0.5, -4, 0, 38), UDim2.new(0.5, 4, 0, 56), Color3.fromRGB(44, 138, 92))
+ui.recordBtn = recordBtn
+ui.playBtn = playBtn
+
+local loopBtn = makeButton(mainPage, "Цикл: ON", UDim2.new(0.5, -4, 0, 30), UDim2.new(0, 0, 0, 100), Color3.fromRGB(46, 108, 156))
+local autoSaveBtn = makeButton(mainPage, "Автосохр.: ON", UDim2.new(0.5, -4, 0, 30), UDim2.new(0.5, 4, 0, 100), Color3.fromRGB(46, 108, 156))
+ui.loopBtn = loopBtn
+ui.autoSaveBtn = autoSaveBtn
+
+local routeBox = Instance.new("TextBox")
+routeBox.Size = UDim2.new(1, 0, 0, 68)
+routeBox.Position = UDim2.new(0, 0, 0, 138)
+routeBox.BackgroundColor3 = Color3.fromRGB(26, 30, 42)
+routeBox.BorderSizePixel = 0
+routeBox.Text = ""
+routeBox.PlaceholderText = "Вставь JSON маршрута Slot1 (поддерживает старые и новые)..."
+routeBox.PlaceholderColor3 = Color3.fromRGB(110, 120, 140)
+routeBox.TextColor3 = Color3.fromRGB(232, 236, 244)
+routeBox.TextSize = 11
+routeBox.Font = Enum.Font.Code
+routeBox.ClearTextOnFocus = false
+routeBox.TextWrapped = true
+routeBox.MultiLine = true
+routeBox.TextXAlignment = Enum.TextXAlignment.Left
+routeBox.TextYAlignment = Enum.TextYAlignment.Top
+routeBox.Parent = mainPage
+addCorner(routeBox, 7)
+addStroke(routeBox, Color3.fromRGB(48, 56, 72), 1)
+
+local expRouteBtn = makeButton(mainPage, "Экспорт маршрута", UDim2.new(0.5, -4, 0, 32), UDim2.new(0, 0, 0, 214), Color3.fromRGB(46, 52, 66))
+local impRouteBtn = makeButton(mainPage, "Импорт маршрута", UDim2.new(0.5, -4, 0, 32), UDim2.new(0.5, 4, 0, 214), Color3.fromRGB(46, 52, 66))
+
+-- === Вкладка 2: Конфиг ===
+local cfgBox = Instance.new("TextBox")
+cfgBox.Size = UDim2.new(1, 0, 0, 46)
+cfgBox.Position = UDim2.new(0, 0, 0, 0)
+cfgBox.BackgroundColor3 = Color3.fromRGB(26, 30, 42)
+cfgBox.BorderSizePixel = 0
+cfgBox.Text = ""
+cfgBox.PlaceholderText = "Вставь AERO6C: (можно без ==) или JSON (пустое name ок)..."
+cfgBox.PlaceholderColor3 = Color3.fromRGB(110, 120, 140)
+cfgBox.TextColor3 = Color3.fromRGB(232, 236, 244)
+cfgBox.TextSize = 10
+cfgBox.Font = Enum.Font.Code
+cfgBox.ClearTextOnFocus = false
+cfgBox.TextWrapped = true
+cfgBox.MultiLine = true
+cfgBox.TextXAlignment = Enum.TextXAlignment.Left
+cfgBox.TextYAlignment = Enum.TextYAlignment.Top
+cfgBox.Parent = cfgPage
+addCorner(cfgBox, 7)
+addStroke(cfgBox, Color3.fromRGB(48, 56, 72), 1)
+
+local importCfgBtn = makeButton(cfgPage, "Импорт", UDim2.new(0.34, -3, 0, 26), UDim2.new(0, 0, 0, 52), Color3.fromRGB(44, 138, 92))
+local copyAeroBtn = makeButton(cfgPage, "AERO6C", UDim2.new(0.33, -3, 0, 26), UDim2.new(0.34, 2, 0, 52), Color3.fromRGB(46, 52, 66))
+local copyJsonBtn = makeButton(cfgPage, "JSON", UDim2.new(0.33, -2, 0, 26), UDim2.new(0.67, 4, 0, 52), Color3.fromRGB(46, 52, 66))
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size = UDim2.new(1, 0, 1, -116)
+scroll.Position = UDim2.new(0, 0, 0, 84)
+scroll.BackgroundColor3 = Color3.fromRGB(23, 27, 37)
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 4
+scroll.CanvasSize = UDim2.new(0, 0, 0, #FIELD_META * 30 + 8)
+scroll.Parent = cfgPage
+addCorner(scroll, 7)
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 4)
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Parent = scroll
+
+local listPad = Instance.new("UIPadding")
+listPad.PaddingTop = UDim.new(0, 4)
+listPad.PaddingLeft = UDim.new(0, 6)
+listPad.PaddingRight = UDim.new(0, 6)
+listPad.Parent = scroll
+
+local function refreshConfigControls()
+    for _, meta in ipairs(FIELD_META) do
+        local ctrl = ui.controls[meta.key]
+        local val = state.config[meta.key]
+        if ctrl then
+            if meta.kind == "bool" then
+                ctrl.Text = val and "ON" or "OFF"
+                ctrl.BackgroundColor3 = val and Color3.fromRGB(44, 138, 92) or Color3.fromRGB(72, 50, 56)
+            else
+                ctrl.Text = tostring(val)
+            end
+        end
+    end
+    titleLbl.Text = "Aero Route v6.2 • " .. state.name
+    updateButtons()
+end
+
+for idx, meta in ipairs(FIELD_META) do
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 26)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = idx
+    row.Parent = scroll
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -86, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = meta.label
+    lbl.TextColor3 = Color3.fromRGB(205, 212, 226)
+    lbl.TextSize = 11
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
+    lbl.Parent = row
+
+    if meta.kind == "bool" then
+        local b = makeButton(row, "", UDim2.new(0, 78, 0, 22), UDim2.new(1, -78, 0, 2))
+        b.MouseButton1Click:Connect(function()
+            state.config[meta.key] = not state.config[meta.key]
+            refreshConfigControls()
+        end)
+        ui.controls[meta.key] = b
+    else
+        local tb = Instance.new("TextBox")
+        tb.Size = UDim2.new(0, 78, 0, 22)
+        tb.Position = UDim2.new(1, -78, 0, 2)
+        tb.BackgroundColor3 = Color3.fromRGB(36, 42, 56)
+        tb.BorderSizePixel = 0
+        tb.Text = tostring(state.config[meta.key])
+        tb.TextColor3 = Color3.fromRGB(238, 242, 248)
+        tb.TextSize = 11
+        tb.Font = Enum.Font.Code
+        tb.ClearTextOnFocus = false
+        tb.Parent = row
+        addCorner(tb, 6)
+        tb.FocusLost:Connect(function()
+            if meta.kind == "number" then
+                local num = tonumber((string.gsub(tb.Text, ",", ".")))
+                if num then
+                    state.config[meta.key] = clamp(num, meta.min, meta.max)
+                end
+            else
+                local clean = sanitizeInput(tb.Text)
+                if #clean > 0 then
+                    state.config[meta.key] = string.upper(string.sub(clean, 1, 16))
+                end
+            end
+            refreshConfigControls()
+        end)
+        ui.controls[meta.key] = tb
+    end
+end
+
+local saveCfgBtn = makeButton(cfgPage, "Сохранить", UDim2.new(0.5, -4, 0, 26), UDim2.new(0, 0, 1, -26), Color3.fromRGB(46, 108, 156))
+local resetCfgBtn = makeButton(cfgPage, "Сброс (aalloo_54)", UDim2.new(0.5, -4, 0, 26), UDim2.new(0.5, 4, 1, -26), Color3.fromRGB(78, 56, 62))
+
+-- =========================================================
+-- 8. ОБРАБОТЧИКИ КНОПОК И ЖИЗНЕННОГО ЦИКЛА
+-- =========================================================
+local function setTab(tab)
+    state.activeTab = tab
+    mainPage.Visible = (tab == "main")
+    cfgPage.Visible = (tab == "cfg")
+    tabMainBtn.BackgroundColor3 = (tab == "main") and Color3.fromRGB(54, 96, 138) or Color3.fromRGB(34, 39, 52)
+    tabCfgBtn.BackgroundColor3 = (tab == "cfg") and Color3.fromRGB(54, 96, 138) or Color3.fromRGB(34, 39, 52)
+end
+
+tabMainBtn.MouseButton1Click:Connect(function() setTab("main") end)
+tabCfgBtn.MouseButton1Click:Connect(function() setTab("cfg") end)
+hideBtn.MouseButton1Click:Connect(togglePanel)
+
+state.charAddedConn = player.CharacterAdded:Connect(function(char)
+    if state.recording then
+        bindRecordingCharacter(char)
+    end
+end)
+
+local function cleanupAll()
+    stopRecording()
+    stopPlayback()
+    if state.charAddedConn then
+        pcall(function() state.charAddedConn:Disconnect() end)
+        state.charAddedConn = nil
+    end
+    for i = #ui.dragConns, 1, -1 do
+        local conn = ui.dragConns[i]
+        ui.dragConns[i] = nil
+        if conn then pcall(function() conn:Disconnect() end) end
+    end
+    pcall(function() screenGui:Destroy() end)
+end
+
+if type(getgenv) == "function" then
+    local env = getgenv()
+    if env then env._AeroRouteV6Cleanup = cleanupAll end
+end
+
+closeBtn.MouseButton1Click:Connect(cleanupAll)
+
+modeBtn.MouseButton1Click:Connect(function()
+    local curIdx = 1
+    for i, m in ipairs(PLAY_MODES) do
+        if m == state.config.PlayMode then
+            curIdx = i
+            break
+        end
+    end
+    local nextMode = PLAY_MODES[(curIdx % #PLAY_MODES) + 1]
+    state.config.PlayMode = nextMode
+    saveConfigToDisk()
+    updateButtons()
+    setStatus("Режим: " .. (PLAY_MODE_LABELS[nextMode] or nextMode), false)
+end)
+
+recordBtn.MouseButton1Click:Connect(function()
+    if state.recording then
+        stopRecording()
+    else
+        startRecording()
+    end
+end)
+
+playBtn.MouseButton1Click:Connect(function()
+    if state.playing then
+        stopPlayback()
+        setStatus("Воспроизведение остановлено", false)
+    else
+        startPlayback()
+    end
+end)
+
+loopBtn.MouseButton1Click:Connect(function()
+    state.config.LoopPlayback = not state.config.LoopPlayback
+    saveConfigToDisk()
+    refreshConfigControls()
+end)
+
+autoSaveBtn.MouseButton1Click:Connect(function()
+    state.config.AutoSaveOnStop = not state.config.AutoSaveOnStop
+    saveConfigToDisk()
+    refreshConfigControls()
+end)
+
+importCfgBtn.MouseButton1Click:Connect(function()
+    local ok, msg = importConfigText(cfgBox.Text)
+    refreshConfigControls()
+    setStatus(msg, not ok)
+end)
+
+copyAeroBtn.MouseButton1Click:Connect(function()
+    local code = exportAero6C()
+    cfgBox.Text = code
+    if safeCopyClipboard(code) then
+        setStatus("AERO6C (с ==) скопирован", false)
+    else
+        setStatus("AERO6C готов в поле сверху", false)
+    end
+end)
+
+copyJsonBtn.MouseButton1Click:Connect(function()
+    local code = exportConfigJSON()
+    if code then
+        cfgBox.Text = code
+        if safeCopyClipboard(code) then
+            setStatus("JSON скопирован", false)
+        else
+            setStatus("JSON готов в поле сверху", false)
+        end
+    else
+        setStatus("Ошибка кодирования JSON", true)
+    end
+end)
+
+saveCfgBtn.MouseButton1Click:Connect(function()
+    if saveConfigToDisk() then
+        setStatus("Сохранено: " .. CONFIG_FILE, false)
+    else
+        setStatus("Применено в памяти (без записи файла)", false)
+    end
+end)
+
+resetCfgBtn.MouseButton1Click:Connect(function()
+    state.config = cloneTable(DEFAULT_CONFIG)
+    state.name = DEFAULT_NAME
+    state.author = ""
+    saveConfigToDisk()
+    refreshConfigControls()
+    setStatus("Сброшено к aalloo_54 (v6.2)", false)
+end)
+
+expRouteBtn.MouseButton1Click:Connect(function()
+    if #state.samples == 0 then
+        setStatus("Маршрут Slot1 пуст", true)
+        return
+    end
+    local encoded = exportRouteJSON()
+    if encoded then
+        routeBox.Text = encoded
+        if safeCopyClipboard(encoded) then
+            setStatus(string.format("Маршрут скопирован (%d т., %d пр.)", #state.samples, #state.jumps), false)
+        else
+            setStatus("Маршрут выведен в поле сверху", false)
+        end
+    end
+end)
+
+impRouteBtn.MouseButton1Click:Connect(function()
+    local ok, msg = loadRouteFromText(routeBox.Text)
+    updateButtons()
+    setStatus(msg, not ok)
+end)
+
+-- =========================================================
+-- 9. ИНИЦИАЛИЗАЦИЯ
+-- =========================================================
+local loadedCfg = loadConfigFromDisk()
+local loadedRoute = loadRouteFromDisk()
+refreshConfigControls()
+
+if loadedCfg and loadedRoute then
+    setStatus(string.format("Готово: %s | %d т. | %d пр.", state.name, #state.samples, #state.jumps), false)
+elseif loadedCfg then
+    setStatus("Загружен конфиг: " .. state.name, false)
+elseif loadedRoute then
+    setStatus(string.format("Конфиг %s | Slot1: %d т. (%d пр.)", state.name, #state.samples, #state.jumps), false)
+else
+    if getFileAPI() then saveConfigToDisk() end
+    setStatus("Готово v6.2: " .. state.name .. " (" .. PLAY_MODE_LABELS[state.config.PlayMode] .. ")", false)
+end
