@@ -1,0 +1,2158 @@
+--==============================================================================
+-- AeroRoute v7.1 (Human Physics) — Delta Executor Edition (Mobile & PC)
+-- Файл: AeroRoute_v7_1_Delta.lua
+-- Совместимость: Delta Executor (Android / iOS / Windows) и аналогичные Luau-среды
+-- Возможности:
+--   • Запись и 1:1 воспроизведение маршрутов, прыжков и ProximityPrompt
+--   • 3 режима движения: Human (Humanoid:Move, без телепортов), MoveTo, Lerp
+--   • 22 настраиваемых параметра в профиле (по умолчанию: aalloo_54)
+--   • Компактный импорт/экспорт через Base64/JSON: коды AERO6R: и AERO6P:
+--   • Слоты 1–5 с сохранением в папку Delta (AeroRoute/) + резерв в памяти
+--   • Опциональный захват поз (Motor6D / Bone Transform)
+--   • Тёмный компактный мобильный UI со сворачиваемой плавающей кнопкой
+--==============================================================================
+
+-- Очистка предыдущего экземпляра при повторном запуске
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.AeroRouteV71Cleanup) == "function" then
+    pcall(env.AeroRouteV71Cleanup)
+end
+
+-- Сервисы Roblox
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    LocalPlayer = Players.LocalPlayer
+end
+
+--==============================================================================
+-- 1. Слой совместимости с Delta Executor
+--==============================================================================
+local Executor = {}
+
+function Executor.getGuiParent()
+    if typeof(gethui) == "function" then
+        local ok, ui = pcall(gethui)
+        if ok and ui then
+            return ui
+        end
+    end
+    local okCore, coreChild = pcall(function()
+        local test = Instance.new("Folder")
+        test.Name = "__AR_TEST__"
+        test.Parent = CoreGui
+        test:Destroy()
+        return CoreGui
+    end)
+    if okCore and coreChild then
+        return CoreGui
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+Executor.hasFiles = (typeof(writefile) == "function")
+    and (typeof(readfile) == "function")
+    and (typeof(isfile) == "function")
+
+Executor.hasFolders = (typeof(isfolder) == "function")
+    and (typeof(makefolder) == "function")
+
+Executor.hasClipboardWrite = (typeof(setclipboard) == "function")
+    or (typeof(toclipboard) == "function")
+
+Executor.hasClipboardRead = (typeof(getclipboard) == "function")
+
+local FOLDER_NAME = "AeroRoute"
+
+function Executor.ensureFolder()
+    if not Executor.hasFolders then
+        return false
+    end
+    local ok, exists = pcall(isfolder, FOLDER_NAME)
+    if ok and exists then
+        return true
+    end
+    local okMake = pcall(makefolder, FOLDER_NAME)
+    return okMake
+end
+
+function Executor.writeFile(relPath, content)
+    if not Executor.hasFiles then
+        return false, "Файловое API недоступно"
+    end
+    Executor.ensureFolder()
+    local fullPath = FOLDER_NAME .. "/" .. relPath
+    local ok, err = pcall(writefile, fullPath, tostring(content))
+    if not ok then
+        return false, tostring(err)
+    end
+    return true, fullPath
+end
+
+function Executor.readFile(relPath)
+    if not Executor.hasFiles then
+        return nil, "Файловое API недоступно"
+    end
+    local fullPath = FOLDER_NAME .. "/" .. relPath
+    local okExists, exists = pcall(isfile, fullPath)
+    if not okExists or not exists then
+        return nil, "Файл не найден"
+    end
+    local ok, data = pcall(readfile, fullPath)
+    if not ok then
+        return nil, tostring(data)
+    end
+    return data, fullPath
+end
+
+function Executor.deleteFile(relPath)
+    if typeof(delfile) ~= "function" then
+        return false
+    end
+    local fullPath = FOLDER_NAME .. "/" .. relPath
+    local okExists, exists = pcall(isfile, fullPath)
+    if okExists and exists then
+        return pcall(delfile, fullPath)
+    end
+    return false
+end
+
+function Executor.setClipboard(text)
+    if typeof(setclipboard) == "function" then
+        return pcall(setclipboard, tostring(text))
+    elseif typeof(toclipboard) == "function" then
+        return pcall(toclipboard, tostring(text))
+    end
+    return false
+end
+
+function Executor.getClipboard()
+    if typeof(getclipboard) == "function" then
+        local ok, data = pcall(getclipboard)
+        if ok and type(data) == "string" then
+            return data
+        end
+    end
+    return nil
+end
+
+function Executor.firePrompt(prompt, method)
+    if not prompt or not prompt.Parent or not prompt.Enabled then
+        return false
+    end
+    local useMethod = method or "Auto"
+    if (useMethod == "Auto" or useMethod == "Fire") and typeof(fireproximityprompt) == "function" then
+        local ok = pcall(fireproximityprompt, prompt, 1)
+        if ok then
+            return true
+        end
+    end
+    if useMethod == "Auto" or useMethod == "Hold" then
+        task.spawn(function()
+            local okBegin = pcall(function()
+                prompt:InputHoldBegin()
+            end)
+            if okBegin then
+                local waitTime = math.max(0.05, (prompt.HoldDuration or 0) + 0.08)
+                task.wait(waitTime)
+                pcall(function()
+                    if prompt and prompt.Parent then
+                        prompt:InputHoldEnd()
+                    end
+                end)
+            end
+        end)
+        return true
+    end
+    return false
+end
+
+--==============================================================================
+-- 2. Чистый Luau Base64 (без сторонних библиотек и зависимостей)
+--==============================================================================
+local B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local B64_ENC = {}
+local B64_DEC = {}
+
+for i = 1, #B64_CHARS do
+    local ch = B64_CHARS:sub(i, i)
+    B64_ENC[i - 1] = ch
+    B64_DEC[string.byte(ch)] = i - 1
+end
+
+local function b64encode(data)
+    local out = {}
+    local n = #data
+    local idx = 1
+    local outIdx = 1
+    while idx <= n do
+        local a = string.byte(data, idx) or 0
+        local b = string.byte(data, idx + 1)
+        local c = string.byte(data, idx + 2)
+        local triple = a * 65536 + (b or 0) * 256 + (c or 0)
+
+        out[outIdx] = B64_ENC[bit32.band(bit32.rshift(triple, 18), 63)]
+        out[outIdx + 1] = B64_ENC[bit32.band(bit32.rshift(triple, 12), 63)]
+        if b then
+            out[outIdx + 2] = B64_ENC[bit32.band(bit32.rshift(triple, 6), 63)]
+        else
+            out[outIdx + 2] = "="
+        end
+        if c then
+            out[outIdx + 3] = B64_ENC[bit32.band(triple, 63)]
+        else
+            out[outIdx + 3] = "="
+        end
+
+        idx += 3
+        outIdx += 4
+    end
+    return table.concat(out)
+end
+
+local function b64decode(encoded)
+    local clean = encoded:gsub("%s+", "")
+    local out = {}
+    local n = #clean
+    if n == 0 or (n % 4) ~= 0 then
+        return nil, "Некорректная длина Base64"
+    end
+    local outIdx = 1
+    local idx = 1
+    while idx <= n do
+        local ca = string.byte(clean, idx)
+        local cb = string.byte(clean, idx + 1)
+        local cc = string.byte(clean, idx + 2)
+        local cd = string.byte(clean, idx + 3)
+
+        local a = B64_DEC[ca]
+        local b = B64_DEC[cb]
+        if not a or not b then
+            return nil, "Повреждённый символ Base64"
+        end
+        local padC = (cc == 61)
+        local padD = (cd == 61)
+        local c = padC and 0 or B64_DEC[cc]
+        local d = padD and 0 or B64_DEC[cd]
+        if (not padC and not c) or (not padD and not d) then
+            return nil, "Повреждённый символ Base64"
+        end
+
+        local triple = a * 262144 + b * 4096 + c * 64 + d
+        out[outIdx] = string.char(bit32.band(bit32.rshift(triple, 16), 255))
+        outIdx += 1
+        if not padC then
+            out[outIdx] = string.char(bit32.band(bit32.rshift(triple, 8), 255))
+            outIdx += 1
+        end
+        if not padD then
+            out[outIdx] = string.char(bit32.band(triple, 255))
+            outIdx += 1
+        end
+        idx += 4
+    end
+    return table.concat(out)
+end
+
+--==============================================================================
+-- 3. Конфигурация (22 параметра) и состояние
+--==============================================================================
+local ROUTE_PREFIX = "AERO6R:"
+local PROFILE_PREFIX = "AERO6P:"
+local VERSION = "7.1"
+
+local function roundNum(val, decimals)
+    local mult = 10 ^ (decimals or 3)
+    return math.floor(val * mult + 0.5) / mult
+end
+
+local function clamp(val, minV, maxV)
+    if val < minV then
+        return minV
+    elseif val > maxV then
+        return maxV
+    end
+    return val
+end
+
+local function getDefaultConfig()
+    return {
+        ProfileName = "aalloo_54",   -- 1. Имя профиля
+        MoveMode = "Human",          -- 2. Режим движения: Human / MoveTo / Lerp
+        SampleHz = 30,               -- 3. Частота записи кадров (Гц)
+        PlaybackSpeed = 1.0,         -- 4. Множитель скорости воспроизведения
+        Smoothness = 0.35,           -- 5. Плавность поворота / Lerp
+        Lookahead = 2.6,             -- 6. Упреждение точки (studs) для Human/MoveTo
+        ReachRadius = 1.6,           -- 7. Радиус достижения конечной точки
+        RotateCharacter = true,      -- 8. Плавный поворот персонажа по курсу
+        MatchWalkSpeed = true,       -- 9. Синхронизация WalkSpeed с записью
+        SyncJumps = true,            -- 10. Воспроизведение прыжков
+        JumpCooldown = 0.32,         -- 11. Анти-дабл-джамп задержка (сек)
+        AutoPrompt = true,           -- 12. Автоактивация ProximityPrompt
+        PromptRadius = 10,           -- 13. Радиус поиска ProximityPrompt (studs)
+        PromptMethod = "Auto",       -- 14. Auto / Fire / Hold
+        LoopPlayback = false,        -- 15. Циклическое воспроизведение
+        LoopDelay = 0.35,            -- 16. Пауза между циклами (сек)
+        AntiStuck = true,            -- 17. Защита от застревания
+        StuckTimeout = 1.1,          -- 18. Время определения застревания (сек)
+        AllowSnapFallback = false,   -- 19. Разрешить мягкую доводку при сильном рассинхроне
+        SnapThreshold = 18,          -- 20. Порог рассинхрона для доводки (studs)
+        CompressIdle = true,         -- 21. Сжимать неподвижные кадры при записи
+        RecordPoses = false,         -- 22. Захватывать Motor6D / Bone Transform
+    }
+end
+
+local CONFIG_LIMITS = {
+    SampleHz = { 10, 60 },
+    PlaybackSpeed = { 0.25, 3.0 },
+    Smoothness = { 0.05, 1.0 },
+    Lookahead = { 0.5, 8.0 },
+    ReachRadius = { 0.5, 6.0 },
+    JumpCooldown = { 0.1, 1.5 },
+    PromptRadius = { 2, 30 },
+    LoopDelay = { 0, 5.0 },
+    StuckTimeout = { 0.4, 4.0 },
+    SnapThreshold = { 6, 80 },
+}
+
+local VALID_MOVE_MODES = { Human = true, MoveTo = true, Lerp = true }
+local VALID_PROMPT_METHODS = { Auto = true, Fire = true, Hold = true }
+
+local Config = getDefaultConfig()
+
+local function deepCopy(tbl)
+    if type(tbl) ~= "table" then
+        return tbl
+    end
+    local copy = {}
+    for k, v in pairs(tbl) do
+        copy[k] = deepCopy(v)
+    end
+    return copy
+end
+
+local function sanitizeConfig(incoming)
+    local clean = deepCopy(Config)
+    if type(incoming) ~= "table" then
+        return clean
+    end
+    local defaults = getDefaultConfig()
+    for key, defVal in pairs(defaults) do
+        local v = incoming[key]
+        if v ~= nil and type(v) == type(defVal) then
+            if key == "MoveMode" then
+                if VALID_MOVE_MODES[v] then
+                    clean[key] = v
+                end
+            elseif key == "PromptMethod" then
+                if VALID_PROMPT_METHODS[v] then
+                    clean[key] = v
+                end
+            elseif key == "ProfileName" then
+                local trimmed = v:gsub("[%c/\\:*?\"<>|]", ""):sub(1, 32)
+                if #trimmed > 0 then
+                    clean[key] = trimmed
+                end
+            elseif CONFIG_LIMITS[key] then
+                local lim = CONFIG_LIMITS[key]
+                clean[key] = roundNum(clamp(v, lim[1], lim[2]), 3)
+            else
+                clean[key] = v
+            end
+        end
+    end
+    return clean
+end
+
+local State = {
+    Mode = "Idle",       -- Idle / Recording / Playing / Paused
+    SelectedSlot = 1,
+    Route = {
+        version = VERSION,
+        frames = {},
+        prompts = {},
+        duration = 0,
+    },
+    Slots = {},          -- Память: [1..5] = routeTable
+    Connections = {},
+    ActiveTab = "Route",
+    PanelVisible = true,
+    Destroyed = false,
+}
+
+-- Внутренние переменные записи/воспроизведения
+local recStartClock = 0
+local recLastSampleClock = 0
+local recPendingJump = false
+local recLastPos = nil
+local recLastYaw = 0
+local recLastMove = Vector3.zero
+local recConnState = nil
+local recConnPrompt = nil
+local recCharRef = nil
+
+local playTime = 0
+local playFrameCursor = 1
+local playFiredPrompts = {}
+local playLastJumpClock = 0
+local playStuckAnchorPos = nil
+local playStuckClock = 0
+local playWaitingLoop = false
+local playLoopWaitUntil = 0
+local playSavedAutoRotate = nil
+local playSavedWalkSpeed = nil
+local playActiveChar = nil
+local playHeartbeatConn = nil
+local recHeartbeatConn = nil
+
+local statusListeners = {}
+local function emitStatus(msg, isError)
+    for _, fn in ipairs(statusListeners) do
+        pcall(fn, msg, isError == true)
+    end
+end
+
+--==============================================================================
+-- 4. Утилиты персонажа, углов, поз и ProximityPrompt
+--==============================================================================
+local function getCharParts()
+    local char = LocalPlayer.Character
+    if not char then
+        return nil, nil, nil
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp then
+        return char, nil, nil
+    end
+    return char, hum, hrp
+end
+
+local function getYawFromCFrame(cf)
+    local look = cf.LookVector
+    return math.atan2(-look.X, -look.Z)
+end
+
+local function lerpAngle(a, b, alpha)
+    local diff = (b - a + math.pi) % (math.pi * 2) - math.pi
+    return a + diff * alpha
+end
+
+local function getInstancePath(inst)
+    local parts = {}
+    local cur = inst
+    local guard = 0
+    while cur and cur ~= game and guard < 20 do
+        table.insert(parts, 1, cur.Name)
+        cur = cur.Parent
+        guard += 1
+    end
+    return table.concat(parts, ".")
+end
+
+local function getPromptWorldPos(prompt)
+    local parent = prompt.Parent
+    if not parent then
+        return nil
+    end
+    if parent:IsA("BasePart") then
+        return parent.Position
+    elseif parent:IsA("Attachment") then
+        return parent.WorldPosition
+    elseif parent:IsA("Model") then
+        local ok, cf = pcall(function()
+            return parent:GetPivot()
+        end)
+        if ok and cf then
+            return cf.Position
+        end
+    end
+    local ancestorPart = parent:FindFirstAncestorWhichIsA("BasePart")
+    if ancestorPart then
+        return ancestorPart.Position
+    end
+    return nil
+end
+
+local function capturePoseSnapshot(char)
+    if not char then
+        return nil
+    end
+    local joints = {}
+    local count = 0
+    for _, inst in ipairs(char:GetDescendants()) do
+        if inst:IsA("Motor6D") or inst:IsA("Bone") then
+            local t = inst.Transform
+            local p = t.Position
+            local rx, ry, rz = t:ToEulerAnglesXYZ()
+            if p.Magnitude > 0.002 or math.abs(rx) > 0.01 or math.abs(ry) > 0.01 or math.abs(rz) > 0.01 then
+                joints[inst.Name] = {
+                    roundNum(p.X, 2), roundNum(p.Y, 2), roundNum(p.Z, 2),
+                    roundNum(rx, 2), roundNum(ry, 2), roundNum(rz, 2),
+                }
+                count += 1
+                if count >= 18 then
+                    break
+                end
+            end
+        end
+    end
+    return (count > 0) and joints or nil
+end
+
+local function applyPoseSnapshot(char, poseData, alpha)
+    if not char or type(poseData) ~= "table" then
+        return
+    end
+    local blend = clamp(alpha or 0.5, 0.05, 1)
+    for _, inst in ipairs(char:GetDescendants()) do
+        if inst:IsA("Motor6D") or inst:IsA("Bone") then
+            local arr = poseData[inst.Name]
+            if type(arr) == "table" and #arr == 6 then
+                local target = CFrame.new(arr[1], arr[2], arr[3]) * CFrame.Angles(arr[4], arr[5], arr[6])
+                pcall(function()
+                    inst.Transform = inst.Transform:Lerp(target, blend)
+                end)
+            end
+        end
+    end
+end
+
+local function findBestPrompt(ev, hrpPos, radius)
+    local best = nil
+    local bestScore = math.huge
+    local targetPos = Vector3.new(ev.x or hrpPos.X, ev.y or hrpPos.Y, ev.z or hrpPos.Z)
+
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("ProximityPrompt") and inst.Enabled then
+            local pPos = getPromptWorldPos(inst)
+            if pPos then
+                local distFromPlayer = (pPos - hrpPos).Magnitude
+                local distFromRec = (pPos - targetPos).Magnitude
+                if distFromPlayer <= radius and distFromRec <= radius + 4 then
+                    local score = distFromRec
+                    if ev.path and getInstancePath(inst) == ev.path then
+                        score -= 100
+                    elseif ev.name and inst.Name == ev.name then
+                        score -= 10
+                    end
+                    if score < bestScore then
+                        bestScore = score
+                        best = inst
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+--==============================================================================
+-- 5. Кодирование/декодирование AERO6R: (маршрут) и AERO6P: (профиль)
+--==============================================================================
+local function encodeRouteCode(routeTable)
+    if type(routeTable) ~= "table" or type(routeTable.frames) ~= "table" or #routeTable.frames == 0 then
+        return nil, "Маршрут пуст"
+    end
+    local compactFrames = {}
+    for i, f in ipairs(routeTable.frames) do
+        compactFrames[i] = {
+            t = roundNum(f.t or 0, 3),
+            x = roundNum(f.x or 0, 3),
+            y = roundNum(f.y or 0, 3),
+            z = roundNum(f.z or 0, 3),
+            yaw = roundNum(f.yaw or 0, 3),
+            mx = roundNum(f.mx or 0, 2),
+            mz = roundNum(f.mz or 0, 2),
+            j = f.j and 1 or nil,
+            st = f.st,
+            ws = f.ws and roundNum(f.ws, 1) or nil,
+            pose = f.pose,
+        }
+    end
+    local payload = {
+        v = VERSION,
+        d = roundNum(routeTable.duration or 0, 3),
+        f = compactFrames,
+        p = routeTable.prompts or {},
+    }
+    local okJson, json = pcall(HttpService.JSONEncode, HttpService, payload)
+    if not okJson then
+        return nil, "Ошибка JSON: " .. tostring(json)
+    end
+    return ROUTE_PREFIX .. b64encode(json), nil
+end
+
+local function decodeRouteCode(rawText)
+    if type(rawText) ~= "string" then
+        return nil, "Пустая строка"
+    end
+    local trimmed = rawText:gsub("^%s+", ""):gsub("%s+$", "")
+    if #trimmed == 0 then
+        return nil, "Вставьте код AERO6R: или JSON"
+    end
+
+    local jsonStr = nil
+    if trimmed:sub(1, #ROUTE_PREFIX):upper() == ROUTE_PREFIX then
+        local b64Part = trimmed:sub(#ROUTE_PREFIX + 1)
+        local decoded, err = b64decode(b64Part)
+        if not decoded then
+            return nil, err
+        end
+        jsonStr = decoded
+    elseif trimmed:sub(1, 1) == "{" then
+        jsonStr = trimmed
+    else
+        return nil, "Ожидается префикс AERO6R:"
+    end
+
+    local ok, data = pcall(HttpService.JSONDecode, HttpService, jsonStr)
+    if not ok or type(data) ~= "table" then
+        return nil, "Не удалось разобрать JSON маршрута"
+    end
+
+    local framesIn = data.f or data.frames
+    if type(framesIn) ~= "table" or #framesIn == 0 then
+        return nil, "В коде нет кадров маршрута"
+    end
+
+    local framesOut = {}
+    local maxT = 0
+    for i, f in ipairs(framesIn) do
+        local ft = tonumber(f.t) or 0
+        if ft > maxT then
+            maxT = ft
+        end
+        framesOut[i] = {
+            t = ft,
+            x = tonumber(f.x) or 0,
+            y = tonumber(f.y) or 0,
+            z = tonumber(f.z) or 0,
+            yaw = tonumber(f.yaw) or 0,
+            mx = tonumber(f.mx) or 0,
+            mz = tonumber(f.mz) or 0,
+            j = (f.j == true or f.j == 1),
+            st = type(f.st) == "string" and f.st or "Running",
+            ws = tonumber(f.ws),
+            pose = type(f.pose) == "table" and f.pose or nil,
+        }
+    end
+
+    local promptsIn = data.p or data.prompts or {}
+    local promptsOut = {}
+    if type(promptsIn) == "table" then
+        for _, ev in ipairs(promptsIn) do
+            if type(ev) == "table" then
+                table.insert(promptsOut, {
+                    t = tonumber(ev.t) or 0,
+                    x = tonumber(ev.x) or 0,
+                    y = tonumber(ev.y) or 0,
+                    z = tonumber(ev.z) or 0,
+                    name = type(ev.name) == "string" and ev.name or nil,
+                    path = type(ev.path) == "string" and ev.path or nil,
+                })
+            end
+        end
+    end
+
+    return {
+        version = tostring(data.v or VERSION),
+        duration = tonumber(data.d or data.duration) or maxT,
+        frames = framesOut,
+        prompts = promptsOut,
+    }, nil
+end
+
+local function encodeProfileCode(cfg)
+    local payload = {
+        v = VERSION,
+        cfg = sanitizeConfig(cfg),
+    }
+    local okJson, json = pcall(HttpService.JSONEncode, HttpService, payload)
+    if not okJson then
+        return nil, "Ошибка JSON: " .. tostring(json)
+    end
+    return PROFILE_PREFIX .. b64encode(json), nil
+end
+
+local function decodeProfileCode(rawText)
+    if type(rawText) ~= "string" then
+        return nil, "Пустая строка"
+    end
+    local trimmed = rawText:gsub("^%s+", ""):gsub("%s+$", "")
+    if #trimmed == 0 then
+        return nil, "Вставьте код AERO6P: или JSON"
+    end
+
+    local jsonStr = nil
+    if trimmed:sub(1, #PROFILE_PREFIX):upper() == PROFILE_PREFIX then
+        local decoded, err = b64decode(trimmed:sub(#PROFILE_PREFIX + 1))
+        if not decoded then
+            return nil, err
+        end
+        jsonStr = decoded
+    elseif trimmed:sub(1, 1) == "{" then
+        jsonStr = trimmed
+    else
+        return nil, "Ожидается префикс AERO6P:"
+    end
+
+    local ok, data = pcall(HttpService.JSONDecode, HttpService, jsonStr)
+    if not ok or type(data) ~= "table" then
+        return nil, "Не удалось разобрать JSON профиля"
+    end
+    local cfgTable = data.cfg or data
+    if type(cfgTable) ~= "table" then
+        return nil, "В коде нет параметров профиля"
+    end
+    return sanitizeConfig(cfgTable), nil
+end
+
+--==============================================================================
+-- 6. Профили и слоты (Delta Workspace + оперативная память)
+--==============================================================================
+local function saveProfileToFile()
+    local code, err = encodeProfileCode(Config)
+    if not code then
+        return false, err
+    end
+    local filename = "profile_" .. Config.ProfileName .. ".txt"
+    local ok, res = Executor.writeFile(filename, code)
+    if not ok then
+        return false, res
+    end
+    return true, res
+end
+
+local function loadProfileFromFile(nameOverride)
+    local targetName = nameOverride or Config.ProfileName
+    local filename = "profile_" .. targetName .. ".txt"
+    local data, err = Executor.readFile(filename)
+    if not data then
+        return false, err
+    end
+    local decoded, decErr = decodeProfileCode(data)
+    if not decoded then
+        return false, decErr
+    end
+    Config = decoded
+    return true, filename
+end
+
+local function saveSlot(slotIndex)
+    slotIndex = clamp(math.floor(slotIndex or State.SelectedSlot), 1, 5)
+    if #State.Route.frames == 0 then
+        return false, "Нечего сохранять — маршрут пуст"
+    end
+    local copy = deepCopy(State.Route)
+    copy.savedAt = os.date("%H:%M:%S")
+    State.Slots[slotIndex] = copy
+
+    local code, encErr = encodeRouteCode(copy)
+    if not code then
+        return true, "Слот " .. slotIndex .. " сохранён в памяти (" .. tostring(encErr) .. ")"
+    end
+    local ok, path = Executor.writeFile("slot_" .. slotIndex .. ".txt", code)
+    if ok then
+        return true, "Слот " .. slotIndex .. " сохранён (" .. path .. ")"
+    end
+    return true, "Слот " .. slotIndex .. " сохранён в памяти"
+end
+
+local function loadSlot(slotIndex)
+    slotIndex = clamp(math.floor(slotIndex or State.SelectedSlot), 1, 5)
+    local fileData = Executor.readFile("slot_" .. slotIndex .. ".txt")
+    if fileData then
+        local decoded, err = decodeRouteCode(fileData)
+        if decoded then
+            decoded.savedAt = "файл"
+            State.Slots[slotIndex] = decoded
+            State.Route = deepCopy(decoded)
+            return true, "Слот " .. slotIndex .. " загружен из файла (" .. #decoded.frames .. " кадров)"
+        end
+    end
+    local mem = State.Slots[slotIndex]
+    if mem and type(mem.frames) == "table" and #mem.frames > 0 then
+        State.Route = deepCopy(mem)
+        return true, "Слот " .. slotIndex .. " загружен из памяти (" .. #mem.frames .. " кадров)"
+    end
+    return false, "Слот " .. slotIndex .. " пуст"
+end
+
+local function deleteSlot(slotIndex)
+    slotIndex = clamp(math.floor(slotIndex or State.SelectedSlot), 1, 5)
+    State.Slots[slotIndex] = nil
+    Executor.deleteFile("slot_" .. slotIndex .. ".txt")
+    return true, "Слот " .. slotIndex .. " очищен"
+end
+
+local function preloadSlotsFromDisk()
+    for i = 1, 5 do
+        local fileData = Executor.readFile("slot_" .. i .. ".txt")
+        if fileData then
+            local decoded = decodeRouteCode(fileData)
+            if decoded then
+                decoded.savedAt = "файл"
+                State.Slots[i] = decoded
+            end
+        end
+    end
+end
+
+--==============================================================================
+-- 7. Ядро записи и Human Physics воспроизведения
+--==============================================================================
+local function restoreHumanoidState(hum)
+    if not hum then
+        return
+    end
+    if playSavedAutoRotate ~= nil then
+        pcall(function()
+            hum.AutoRotate = playSavedAutoRotate
+        end)
+        playSavedAutoRotate = nil
+    end
+    if playSavedWalkSpeed ~= nil then
+        pcall(function()
+            hum.WalkSpeed = playSavedWalkSpeed
+        end)
+        playSavedWalkSpeed = nil
+    end
+    pcall(function()
+        hum:Move(Vector3.zero, false)
+    end)
+end
+
+local function disconnectRecHooks()
+    if recHeartbeatConn then
+        recHeartbeatConn:Disconnect()
+        recHeartbeatConn = nil
+    end
+    if recConnState then
+        recConnState:Disconnect()
+        recConnState = nil
+    end
+    if recConnPrompt then
+        recConnPrompt:Disconnect()
+        recConnPrompt = nil
+    end
+    recCharRef = nil
+end
+
+local function disconnectPlayHooks()
+    if playHeartbeatConn then
+        playHeartbeatConn:Disconnect()
+        playHeartbeatConn = nil
+    end
+    local _, hum = getCharParts()
+    if playActiveChar then
+        local oldHum = playActiveChar:FindFirstChildOfClass("Humanoid")
+        restoreHumanoidState(oldHum)
+    end
+    restoreHumanoidState(hum)
+    playActiveChar = nil
+end
+
+local function stopAll(silent)
+    disconnectRecHooks()
+    disconnectPlayHooks()
+    State.Mode = "Idle"
+    playWaitingLoop = false
+    if not silent then
+        emitStatus("Остановлено", false)
+    end
+end
+
+local function bindRecorderCharacterHooks(char, hum)
+    if recConnState then
+        recConnState:Disconnect()
+        recConnState = nil
+    end
+    recCharRef = char
+    if hum then
+        recConnState = hum.StateChanged:Connect(function(_, newState)
+            if newState == Enum.HumanoidStateType.Jumping then
+                recPendingJump = true
+            end
+        end)
+    end
+end
+
+local function startRecording()
+    stopAll(true)
+    local char, hum, hrp = getCharParts()
+    if not char or not hum or not hrp then
+        emitStatus("Персонаж ещё не загружен", true)
+        return
+    end
+
+    State.Route = {
+        version = VERSION,
+        frames = {},
+        prompts = {},
+        duration = 0,
+    }
+    State.Mode = "Recording"
+    recStartClock = os.clock()
+    recLastSampleClock = 0
+    recPendingJump = false
+    recLastPos = nil
+    recLastYaw = getYawFromCFrame(hrp.CFrame)
+    recLastMove = Vector3.zero
+
+    bindRecorderCharacterHooks(char, hum)
+
+    recConnPrompt = ProximityPromptService.PromptTriggered:Connect(function(prompt, triggerPlayer)
+        if State.Mode ~= "Recording" or triggerPlayer ~= LocalPlayer then
+            return
+        end
+        local pPos = getPromptWorldPos(prompt)
+        if not pPos then
+            return
+        end
+        table.insert(State.Route.prompts, {
+            t = roundNum(os.clock() - recStartClock, 3),
+            name = prompt.Name,
+            path = getInstancePath(prompt),
+            x = roundNum(pPos.X, 3),
+            y = roundNum(pPos.Y, 3),
+            z = roundNum(pPos.Z, 3),
+        })
+    end)
+
+    recHeartbeatConn = RunService.Heartbeat:Connect(function()
+        if State.Mode ~= "Recording" then
+            return
+        end
+        local c, h, r = getCharParts()
+        if not c or not h or not r then
+            return
+        end
+        if c ~= recCharRef then
+            bindRecorderCharacterHooks(c, h)
+        end
+
+        local now = os.clock()
+        local interval = 1 / clamp(Config.SampleHz, 10, 60)
+        if (now - recLastSampleClock) < interval and not recPendingJump then
+            return
+        end
+        recLastSampleClock = now
+
+        local t = now - recStartClock
+        local pos = r.Position
+        local yaw = getYawFromCFrame(r.CFrame)
+        local moveDir = h.MoveDirection
+        local jumpNow = recPendingJump or (h:GetState() == Enum.HumanoidStateType.Jumping and h.Jump)
+        recPendingJump = false
+
+        -- Сжатие неподвижных кадров (кроме первого, прыжков и смены направления)
+        if Config.CompressIdle and recLastPos and not jumpNow then
+            local dp = (pos - recLastPos).Magnitude
+            local dyaw = math.abs((yaw - recLastYaw + math.pi) % (math.pi * 2) - math.pi)
+            local dm = (moveDir - recLastMove).Magnitude
+            local prevFrame = State.Route.frames[#State.Route.frames]
+            local dtPrev = prevFrame and (t - prevFrame.t) or 1
+            if dp < 0.04 and dyaw < 0.05 and dm < 0.05 and dtPrev < 0.35 then
+                State.Route.duration = roundNum(t, 3)
+                return
+            end
+        end
+
+        local frame = {
+            t = roundNum(t, 3),
+            x = roundNum(pos.X, 3),
+            y = roundNum(pos.Y, 3),
+            z = roundNum(pos.Z, 3),
+            yaw = roundNum(yaw, 3),
+            mx = roundNum(moveDir.X, 2),
+            mz = roundNum(moveDir.Z, 2),
+            j = jumpNow or nil,
+            st = h:GetState().Name,
+            ws = roundNum(h.WalkSpeed, 1),
+        }
+        if Config.RecordPoses then
+            frame.pose = capturePoseSnapshot(c)
+        end
+
+        table.insert(State.Route.frames, frame)
+        State.Route.duration = roundNum(t, 3)
+        recLastPos = pos
+        recLastYaw = yaw
+        recLastMove = moveDir
+    end)
+
+    emitStatus("Идёт запись маршрута...", false)
+end
+
+local function sampleRouteAtTime(frames, t)
+    local count = #frames
+    if count == 0 then
+        return nil, 1
+    end
+    if t <= frames[1].t then
+        return {
+            pos = Vector3.new(frames[1].x, frames[1].y, frames[1].z),
+            yaw = frames[1].yaw or 0,
+            ws = frames[1].ws,
+            pose = frames[1].pose,
+        }, 1
+    end
+    if t >= frames[count].t then
+        local last = frames[count]
+        return {
+            pos = Vector3.new(last.x, last.y, last.z),
+            yaw = last.yaw or 0,
+            ws = last.ws,
+            pose = last.pose,
+        }, count
+    end
+
+    local i = playFrameCursor
+    if i < 1 then
+        i = 1
+    elseif i >= count then
+        i = count - 1
+    end
+    while i > 1 and frames[i].t > t do
+        i -= 1
+    end
+    while i < count - 1 and frames[i + 1].t < t do
+        i += 1
+    end
+
+    local f1 = frames[i]
+    local f2 = frames[i + 1]
+    local span = math.max(0.0001, f2.t - f1.t)
+    local alpha = clamp((t - f1.t) / span, 0, 1)
+
+    local p1 = Vector3.new(f1.x, f1.y, f1.z)
+    local p2 = Vector3.new(f2.x, f2.y, f2.z)
+    return {
+        pos = p1:Lerp(p2, alpha),
+        yaw = lerpAngle(f1.yaw or 0, f2.yaw or 0, alpha),
+        ws = f1.ws,
+        pose = (alpha < 0.5) and f1.pose or f2.pose,
+    }, i
+end
+
+local function resetPlaybackCursor()
+    playTime = 0
+    playFrameCursor = 1
+    playFiredPrompts = {}
+    playStuckAnchorPos = nil
+    playStuckClock = os.clock()
+    playWaitingLoop = false
+end
+
+local function startPlayback(isResume)
+    local frames = State.Route.frames
+    if not frames or #frames == 0 then
+        emitStatus("Маршрут пуст — сначала запиши или импортируй", true)
+        return
+    end
+    local char, hum, hrp = getCharParts()
+    if not char or not hum or not hrp then
+        emitStatus("Персонаж не найден", true)
+        return
+    end
+
+    local wasPaused = (State.Mode == "Paused") and isResume
+    disconnectRecHooks()
+    if playHeartbeatConn then
+        playHeartbeatConn:Disconnect()
+        playHeartbeatConn = nil
+    end
+
+    if not wasPaused then
+        resetPlaybackCursor()
+    end
+
+    playActiveChar = char
+    if playSavedAutoRotate == nil then
+        playSavedAutoRotate = hum.AutoRotate
+    end
+    if playSavedWalkSpeed == nil then
+        playSavedWalkSpeed = hum.WalkSpeed
+    end
+
+    State.Mode = "Playing"
+    playStuckAnchorPos = hrp.Position
+    playStuckClock = os.clock()
+
+    playHeartbeatConn = RunService.Heartbeat:Connect(function(dt)
+        if State.Mode ~= "Playing" then
+            return
+        end
+        local c, h, r = getCharParts()
+        if not c or not h or not r or h.Health <= 0 then
+            return
+        end
+        if c ~= playActiveChar then
+            playActiveChar = c
+            playSavedAutoRotate = h.AutoRotate
+            playSavedWalkSpeed = h.WalkSpeed
+        end
+
+        local route = State.Route
+        local totalDuration = math.max(route.duration or 0, route.frames[#route.frames].t or 0)
+
+        -- Пауза между циклами
+        if playWaitingLoop then
+            h:Move(Vector3.zero, false)
+            if os.clock() >= playLoopWaitUntil then
+                resetPlaybackCursor()
+            else
+                return
+            end
+        end
+
+        local prevTime = playTime
+        playTime += dt * clamp(Config.PlaybackSpeed, 0.25, 3.0)
+
+        local sample, idx = sampleRouteAtTime(route.frames, playTime)
+        if not sample then
+            stopAll(false)
+            return
+        end
+
+        -- Проверка прыжков на промежутке [prevTime, playTime]
+        local needJump = false
+        for k = playFrameCursor, math.min(idx + 1, #route.frames) do
+            local fk = route.frames[k]
+            if fk.j and fk.t >= prevTime - 0.05 and fk.t <= playTime + 0.06 then
+                needJump = true
+                break
+            end
+        end
+        playFrameCursor = idx
+
+        -- Синхронизация WalkSpeed
+        if Config.MatchWalkSpeed and sample.ws then
+            h.WalkSpeed = clamp(sample.ws, 4, 150)
+        elseif playSavedWalkSpeed then
+            h.WalkSpeed = playSavedWalkSpeed
+        end
+
+        -- Точка упреждения (Lookahead) для плавной траектории Human/MoveTo
+        local lookSample = sample
+        if Config.MoveMode ~= "Lerp" then
+            local lookAheadSec = clamp(Config.Lookahead / math.max(4, h.WalkSpeed), 0.04, 0.55)
+            local ls = sampleRouteAtTime(route.frames, math.min(totalDuration, playTime + lookAheadSec))
+            if ls then
+                lookSample = ls
+            end
+        end
+
+        local curPos = r.Position
+        local toTarget = lookSample.pos - curPos
+        local flatVec = Vector3.new(toTarget.X, 0, toTarget.Z)
+        local flatDist = flatVec.Magnitude
+
+        -- Управление поворотом без резких телепортов
+        local smoothAlpha = clamp(Config.Smoothness * math.min(2.5, dt * 60), 0.04, 1)
+        if Config.MoveMode == "Lerp" then
+            h.AutoRotate = false
+            local targetCF = CFrame.new(sample.pos) * CFrame.Angles(0, sample.yaw, 0)
+            r.CFrame = r.CFrame:Lerp(targetCF, smoothAlpha)
+            h:Move(Vector3.zero, false)
+        elseif Config.MoveMode == "MoveTo" then
+            h.AutoRotate = not Config.RotateCharacter
+            h:MoveTo(lookSample.pos)
+            if Config.RotateCharacter then
+                local curYaw = getYawFromCFrame(r.CFrame)
+                local nextYaw = lerpAngle(curYaw, sample.yaw, smoothAlpha)
+                r.CFrame = CFrame.new(curPos) * CFrame.Angles(0, nextYaw, 0)
+            end
+        else
+            -- Режим Human (Humanoid:Move) — максимально естественное движение
+            h.AutoRotate = not Config.RotateCharacter
+            if flatDist > 0.25 then
+                local dir = flatVec.Unit
+                h:Move(dir, false)
+            else
+                h:Move(Vector3.zero, false)
+            end
+            if Config.RotateCharacter then
+                local curYaw = getYawFromCFrame(r.CFrame)
+                local nextYaw = lerpAngle(curYaw, sample.yaw, smoothAlpha)
+                r.CFrame = CFrame.new(curPos) * CFrame.Angles(0, nextYaw, 0)
+            end
+        end
+
+        -- Применение сохранённой позы Motor6D / Bone (если включена в записи)
+        if sample.pose then
+            applyPoseSnapshot(c, sample.pose, smoothAlpha)
+        end
+
+        -- Синхронный прыжок с защитой от дабл-джампа
+        if Config.SyncJumps and needJump then
+            local now = os.clock()
+            if (now - playLastJumpClock) >= clamp(Config.JumpCooldown, 0.1, 1.5) then
+                playLastJumpClock = now
+                h.Jump = true
+                pcall(function()
+                    local st = h:GetState()
+                    if st ~= Enum.HumanoidStateType.Freefall and st ~= Enum.HumanoidStateType.Jumping then
+                        h:ChangeState(Enum.HumanoidStateType.Jumping)
+                    end
+                end)
+            end
+        end
+
+        -- Анти-застревание и мягкий fallback при сильном рассинхроне
+        local distToExact = (sample.pos - curPos).Magnitude
+        if Config.AllowSnapFallback and distToExact > Config.SnapThreshold then
+            r.CFrame = CFrame.new(sample.pos + Vector3.new(0, 0.4, 0)) * CFrame.Angles(0, sample.yaw, 0)
+            playStuckAnchorPos = r.Position
+            playStuckClock = os.clock()
+        elseif Config.AntiStuck and Config.MoveMode ~= "Lerp" then
+            if distToExact > Config.ReachRadius * 1.4 then
+                if (curPos - playStuckAnchorPos).Magnitude < 0.7 then
+                    if (os.clock() - playStuckClock) >= Config.StuckTimeout then
+                        playStuckClock = os.clock()
+                        if (os.clock() - playLastJumpClock) >= Config.JumpCooldown then
+                            playLastJumpClock = os.clock()
+                            h.Jump = true
+                        end
+                    end
+                else
+                    playStuckAnchorPos = curPos
+                    playStuckClock = os.clock()
+                end
+            else
+                playStuckAnchorPos = curPos
+                playStuckClock = os.clock()
+            end
+        end
+
+        -- Автоактивация ProximityPrompt
+        if Config.AutoPrompt and route.prompts and #route.prompts > 0 then
+            for pIdx, ev in ipairs(route.prompts) do
+                if not playFiredPrompts[pIdx] and playTime >= (ev.t - 0.18) and playTime <= (ev.t + 1.2) then
+                    local prompt = findBestPrompt(ev, curPos, Config.PromptRadius)
+                    if prompt then
+                        playFiredPrompts[pIdx] = true
+                        Executor.firePrompt(prompt, Config.PromptMethod)
+                    end
+                end
+            end
+        end
+
+        -- Окончание маршрута
+        if playTime >= totalDuration then
+            local endFrame = route.frames[#route.frames]
+            local endPos = Vector3.new(endFrame.x, endFrame.y, endFrame.z)
+            local endDist = Vector3.new(endPos.X - curPos.X, 0, endPos.Z - curPos.Z).Magnitude
+            if endDist <= Config.ReachRadius or playTime >= totalDuration + 0.65 then
+                if Config.LoopPlayback then
+                    playWaitingLoop = true
+                    playLoopWaitUntil = os.clock() + Config.LoopDelay
+                    h:Move(Vector3.zero, false)
+                else
+                    stopAll(true)
+                    emitStatus("Маршрут завершён", false)
+                end
+            end
+        end
+    end)
+
+    emitStatus(wasPaused and "Воспроизведение продолжено" or ("Старт (" .. Config.MoveMode .. ")"), false)
+end
+
+local function togglePause()
+    if State.Mode == "Playing" then
+        State.Mode = "Paused"
+        if playHeartbeatConn then
+            playHeartbeatConn:Disconnect()
+            playHeartbeatConn = nil
+        end
+        local _, hum = getCharParts()
+        restoreHumanoidState(hum)
+        emitStatus("Пауза", false)
+    elseif State.Mode == "Paused" then
+        startPlayback(true)
+    end
+end
+
+--==============================================================================
+-- 8. Тёмный, компактный и удобный для телефона UI (Delta Mobile Ready)
+--==============================================================================
+local THEME = {
+    Bg = Color3.fromRGB(16, 18, 24),
+    Surface = Color3.fromRGB(24, 28, 36),
+    Card = Color3.fromRGB(32, 37, 48),
+    Border = Color3.fromRGB(54, 62, 78),
+    Accent = Color3.fromRGB(82, 139, 255),
+    Green = Color3.fromRGB(48, 196, 128),
+    Red = Color3.fromRGB(235, 87, 87),
+    Amber = Color3.fromRGB(242, 179, 61),
+    Text = Color3.fromRGB(235, 239, 245),
+    Muted = Color3.fromRGB(148, 158, 176),
+}
+
+local function addCorner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 8)
+    c.Parent = parent
+    return c
+end
+
+local function addStroke(parent, color, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color = color or THEME.Border
+    s.Thickness = thickness or 1
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = parent
+    return s
+end
+
+local function makeButton(parent, text, bgColor, textColor, size, pos)
+    local b = Instance.new("TextButton")
+    b.AutoButtonColor = true
+    b.BackgroundColor3 = bgColor or THEME.Card
+    b.TextColor3 = textColor or THEME.Text
+    b.Font = Enum.Font.GothamSemibold
+    b.TextSize = 12
+    b.Text = text
+    b.Size = size or UDim2.new(1, 0, 0, 32)
+    b.Position = pos or UDim2.new(0, 0, 0, 0)
+    b.BorderSizePixel = 0
+    b.Parent = parent
+    addCorner(b, 7)
+    addStroke(b, THEME.Border, 1)
+    return b
+end
+
+local function makeLabel(parent, text, size, pos, textColor, fontSize, align)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.Text = text
+    l.TextColor3 = textColor or THEME.Text
+    l.Font = Enum.Font.Gotham
+    l.TextSize = fontSize or 12
+    l.TextXAlignment = align or Enum.TextXAlignment.Left
+    l.TextYAlignment = Enum.TextYAlignment.Center
+    l.Size = size or UDim2.new(1, 0, 0, 20)
+    l.Position = pos or UDim2.new(0, 0, 0, 0)
+    l.Parent = parent
+    return l
+end
+
+-- Универсальный drag (Touch + Mouse) с защитой от ухода за границы экрана
+local function makeDraggable(handle, targetFrame, onTapOnly)
+    local dragging = false
+    local dragInput = nil
+    local dragStart = Vector2.zero
+    local startPos = UDim2.new()
+    local movedDist = 0
+
+    local c1 = handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = Vector2.new(input.Position.X, input.Position.Y)
+            startPos = targetFrame.Position
+            movedDist = 0
+            dragInput = input
+
+            local endConn
+            endConn = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    if endConn then
+                        endConn:Disconnect()
+                    end
+                    if onTapOnly and movedDist < 9 then
+                        onTapOnly()
+                    end
+                end
+            end)
+        end
+    end)
+
+    local c2 = handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+
+    local c3 = UserInputService.InputChanged:Connect(function(input)
+        if not dragging or input ~= dragInput then
+            return
+        end
+        local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+        if delta.Magnitude > movedDist then
+            movedDist = delta.Magnitude
+        end
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
+        local fw = targetFrame.AbsoluteSize.X
+        local fh = targetFrame.AbsoluteSize.Y
+        local newX = clamp(startPos.X.Offset + delta.X, 4, math.max(4, vp.X - fw - 4))
+        local newY = clamp(startPos.Y.Offset + delta.Y, 4, math.max(4, vp.Y - fh - 4))
+        targetFrame.Position = UDim2.new(0, newX, 0, newY)
+    end)
+
+    table.insert(State.Connections, c1)
+    table.insert(State.Connections, c2)
+    table.insert(State.Connections, c3)
+end
+
+-- Корневой ScreenGui
+preloadSlotsFromDisk()
+
+local guiParent = Executor.getGuiParent()
+local oldGui = guiParent:FindFirstChild("AeroRoute_v7_1_Delta")
+if oldGui then
+    oldGui:Destroy()
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "AeroRoute_v7_1_Delta"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 999
+ScreenGui.Parent = guiParent
+
+-- Плавающая кнопка-пилюля (удобно скрывать на телефоне)
+local TogglePill = Instance.new("Frame")
+TogglePill.Name = "TogglePill"
+TogglePill.Size = UDim2.new(0, 66, 0, 32)
+TogglePill.Position = UDim2.new(0, 14, 0, 96)
+TogglePill.BackgroundColor3 = THEME.Bg
+TogglePill.BackgroundTransparency = 0.08
+TogglePill.Parent = ScreenGui
+addCorner(TogglePill, 16)
+addStroke(TogglePill, THEME.Border, 1.2)
+
+local PillDot = Instance.new("Frame")
+PillDot.Size = UDim2.new(0, 8, 0, 8)
+PillDot.Position = UDim2.new(0, 10, 0.5, -4)
+PillDot.BackgroundColor3 = THEME.Muted
+PillDot.BorderSizePixel = 0
+PillDot.Parent = TogglePill
+addCorner(PillDot, 4)
+
+makeLabel(TogglePill, "AR 7.1", UDim2.new(1, -24, 1, 0), UDim2.new(0, 22, 0, 0), THEME.Text, 11, Enum.TextXAlignment.Left)
+
+-- Основное окно
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 322, 0, 396)
+MainFrame.Position = UDim2.new(0, 14, 0, 136)
+MainFrame.BackgroundColor3 = THEME.Bg
+MainFrame.BackgroundTransparency = 0.04
+MainFrame.Active = true
+MainFrame.Parent = ScreenGui
+addCorner(MainFrame, 12)
+addStroke(MainFrame, THEME.Border, 1.2)
+
+-- Адаптация масштаба на совсем узких экранах
+local UIScaleObj = Instance.new("UIScale")
+UIScaleObj.Parent = MainFrame
+local function updateScale()
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return
+    end
+    local vp = cam.ViewportSize
+    local maxScaleW = (vp.X - 16) / 322
+    local maxScaleH = (vp.Y - 24) / 396
+    UIScaleObj.Scale = clamp(math.min(1, maxScaleW, maxScaleH), 0.72, 1)
+end
+updateScale()
+if workspace.CurrentCamera then
+    table.insert(State.Connections, workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale))
+end
+
+-- Заголовок окна (зона перетаскивания)
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 36)
+Header.BackgroundColor3 = THEME.Surface
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+addCorner(Header, 12)
+
+local HeaderFix = Instance.new("Frame")
+HeaderFix.Size = UDim2.new(1, 0, 0, 12)
+HeaderFix.Position = UDim2.new(0, 0, 1, -12)
+HeaderFix.BackgroundColor3 = THEME.Surface
+HeaderFix.BorderSizePixel = 0
+HeaderFix.Parent = Header
+
+local HeaderDot = Instance.new("Frame")
+HeaderDot.Size = UDim2.new(0, 9, 0, 9)
+HeaderDot.Position = UDim2.new(0, 12, 0.5, -4)
+HeaderDot.BackgroundColor3 = THEME.Muted
+HeaderDot.BorderSizePixel = 0
+HeaderDot.Parent = Header
+addCorner(HeaderDot, 5)
+
+local TitleLbl = makeLabel(Header, "AeroRoute v7.1  •  Delta", UDim2.new(1, -104, 1, 0), UDim2.new(0, 27, 0, 0), THEME.Text, 12, Enum.TextXAlignment.Left)
+TitleLbl.Font = Enum.Font.GothamBold
+
+local MinBtn = makeButton(Header, "_", THEME.Card, THEME.Text, UDim2.new(0, 28, 0, 24), UDim2.new(1, -66, 0.5, -12))
+local CloseBtn = makeButton(Header, "×", Color3.fromRGB(68, 30, 36), THEME.Red, UDim2.new(0, 28, 0, 24), UDim2.new(1, -34, 0.5, -12))
+CloseBtn.TextSize = 15
+
+makeDraggable(Header, MainFrame, nil)
+makeDraggable(TogglePill, TogglePill, function()
+    State.PanelVisible = not State.PanelVisible
+    MainFrame.Visible = State.PanelVisible
+end)
+
+MinBtn.Activated:Connect(function()
+    State.PanelVisible = false
+    MainFrame.Visible = false
+end)
+
+local function cleanup()
+    if State.Destroyed then
+        return
+    end
+    State.Destroyed = true
+    stopAll(true)
+    for _, conn in ipairs(State.Connections) do
+        pcall(function()
+            conn:Disconnect()
+        end)
+    end
+    State.Connections = {}
+    if ScreenGui and ScreenGui.Parent then
+        ScreenGui:Destroy()
+    end
+    env.AeroRouteV71Cleanup = nil
+end
+env.AeroRouteV71Cleanup = cleanup
+
+CloseBtn.Activated:Connect(cleanup)
+
+-- Панель вкладок
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -16, 0, 30)
+TabBar.Position = UDim2.new(0, 8, 0, 42)
+TabBar.BackgroundTransparency = 1
+TabBar.Parent = MainFrame
+
+local tabButtons = {}
+local tabPages = {}
+local tabDefs = {
+    { id = "Route", label = "Маршрут" },
+    { id = "Config", label = "Конфиг" },
+    { id = "Codes", label = "Коды" },
+    { id = "Slots", label = "Слоты" },
+}
+
+for i, def in ipairs(tabDefs) do
+    local w = 1 / #tabDefs
+    local b = makeButton(TabBar, def.label, THEME.Surface, THEME.Muted, UDim2.new(w, -4, 1, 0), UDim2.new((i - 1) * w, 2, 0, 0))
+    b.TextSize = 11
+    tabButtons[def.id] = b
+
+    local page = Instance.new("Frame")
+    page.Name = "Page_" .. def.id
+    page.Size = UDim2.new(1, -16, 1, -110)
+    page.Position = UDim2.new(0, 8, 0, 78)
+    page.BackgroundTransparency = 1
+    page.Visible = (def.id == "Route")
+    page.Parent = MainFrame
+    tabPages[def.id] = page
+end
+
+-- Нижняя строка статуса
+local StatusBar = Instance.new("Frame")
+StatusBar.Size = UDim2.new(1, -16, 0, 24)
+StatusBar.Position = UDim2.new(0, 8, 1, -29)
+StatusBar.BackgroundColor3 = THEME.Surface
+StatusBar.Parent = MainFrame
+addCorner(StatusBar, 6)
+addStroke(StatusBar, THEME.Border, 1)
+
+local StatusLbl = makeLabel(StatusBar, "Готов • Профиль: " .. Config.ProfileName, UDim2.new(1, -12, 1, 0), UDim2.new(0, 6, 0, 0), THEME.Muted, 11, Enum.TextXAlignment.Left)
+StatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+
+table.insert(statusListeners, function(msg, isError)
+    StatusLbl.Text = msg
+    StatusLbl.TextColor3 = isError and THEME.Red or THEME.Muted
+end)
+
+local function switchTab(tabId)
+    State.ActiveTab = tabId
+    for id, page in pairs(tabPages) do
+        page.Visible = (id == tabId)
+        local btn = tabButtons[id]
+        if id == tabId then
+            btn.BackgroundColor3 = THEME.Accent
+            btn.TextColor3 = Color3.new(1, 1, 1)
+        else
+            btn.BackgroundColor3 = THEME.Surface
+            btn.TextColor3 = THEME.Muted
+        end
+    end
+end
+
+for _, def in ipairs(tabDefs) do
+    tabButtons[def.id].Activated:Connect(function()
+        switchTab(def.id)
+    end)
+end
+
+--==============================================================================
+-- Вкладка 1: Маршрут
+--==============================================================================
+local pRoute = tabPages.Route
+
+local InfoCard = Instance.new("Frame")
+InfoCard.Size = UDim2.new(1, 0, 0, 66)
+InfoCard.BackgroundColor3 = THEME.Surface
+InfoCard.Parent = pRoute
+addCorner(InfoCard, 8)
+addStroke(InfoCard, THEME.Border, 1)
+
+local InfoTop = makeLabel(InfoCard, "Режим: Idle  •  Движение: Human", UDim2.new(1, -16, 0, 22), UDim2.new(0, 8, 0, 4), THEME.Text, 12, Enum.TextXAlignment.Left)
+InfoTop.Font = Enum.Font.GothamSemibold
+local InfoMid = makeLabel(InfoCard, "Кадры: 0  •  Длит.: 0.00с  •  Prompt: 0", UDim2.new(1, -16, 0, 18), UDim2.new(0, 8, 0, 26), THEME.Muted, 11, Enum.TextXAlignment.Left)
+local InfoBot = makeLabel(InfoCard, "Слот: #1  •  Профиль: " .. Config.ProfileName, UDim2.new(1, -16, 0, 18), UDim2.new(0, 8, 0, 44), THEME.Muted, 11, Enum.TextXAlignment.Left)
+
+-- Главные кнопки управления
+local BtnRec = makeButton(pRoute, "● REC", Color3.fromRGB(64, 28, 34), THEME.Red, UDim2.new(0.5, -3, 0, 38), UDim2.new(0, 0, 0, 74))
+BtnRec.TextSize = 13
+local BtnPlay = makeButton(pRoute, "▶ PLAY", Color3.fromRGB(24, 58, 46), THEME.Green, UDim2.new(0.5, -3, 0, 38), UDim2.new(0.5, 3, 0, 74))
+BtnPlay.TextSize = 13
+local BtnPause = makeButton(pRoute, "⏸ ПАУЗА", THEME.Card, THEME.Amber, UDim2.new(0.5, -3, 0, 34), UDim2.new(0, 0, 0, 118))
+local BtnStop = makeButton(pRoute, "■ СТОП", THEME.Card, THEME.Text, UDim2.new(0.5, -3, 0, 34), UDim2.new(0.5, 3, 0, 118))
+
+-- Быстрые переключатели
+local function makeQuickToggle(parent, text, pos, size, keyName)
+    local b = makeButton(parent, "", THEME.Surface, THEME.Muted, size, pos)
+    b.TextSize = 11
+    local function refresh()
+        local on = Config[keyName] == true
+        b.Text = text .. ": " .. (on and "ВКЛ" or "ВЫКЛ")
+        b.BackgroundColor3 = on and Color3.fromRGB(28, 50, 82) or THEME.Surface
+        b.TextColor3 = on and THEME.Text or THEME.Muted
+    end
+    b.Activated:Connect(function()
+        Config[keyName] = not Config[keyName]
+        refresh()
+        emitStatus(keyName .. " -> " .. tostring(Config[keyName]), false)
+    end)
+    refresh()
+    return b, refresh
+end
+
+local refreshQuickFns = {}
+do
+    local _, r1 = makeQuickToggle(pRoute, "Цикл", UDim2.new(0, 0, 0, 160), UDim2.new(0.333, -3, 0, 30), "LoopPlayback")
+    local _, r2 = makeQuickToggle(pRoute, "Prompt", UDim2.new(0.333, 2, 0, 160), UDim2.new(0.333, -3, 0, 30), "AutoPrompt")
+    local _, r3 = makeQuickToggle(pRoute, "Прыжки", UDim2.new(0.666, 3, 0, 160), UDim2.new(0.334, -3, 0, 30), "SyncJumps")
+    table.insert(refreshQuickFns, r1)
+    table.insert(refreshQuickFns, r2)
+    table.insert(refreshQuickFns, r3)
+end
+
+-- Быстрый выбор слота 1..5
+makeLabel(pRoute, "Активный слот:", UDim2.new(1, 0, 0, 18), UDim2.new(0, 0, 0, 196), THEME.Muted, 11)
+local quickSlotBtns = {}
+local function refreshQuickSlots()
+    for i = 1, 5 do
+        local b = quickSlotBtns[i]
+        if i == State.SelectedSlot then
+            b.BackgroundColor3 = THEME.Accent
+            b.TextColor3 = Color3.new(1, 1, 1)
+        elseif State.Slots[i] then
+            b.BackgroundColor3 = Color3.fromRGB(36, 48, 64)
+            b.TextColor3 = THEME.Green
+        else
+            b.BackgroundColor3 = THEME.Surface
+            b.TextColor3 = THEME.Muted
+        end
+    end
+end
+
+for i = 1, 5 do
+    local sb = makeButton(pRoute, tostring(i), THEME.Surface, THEME.Muted, UDim2.new(0.2, -3, 0, 28), UDim2.new((i - 1) * 0.2, 1, 0, 216))
+    quickSlotBtns[i] = sb
+    sb.Activated:Connect(function()
+        State.SelectedSlot = i
+        refreshQuickSlots()
+        emitStatus("Выбран слот #" .. i, false)
+    end)
+end
+
+local BtnQuickSave = makeButton(pRoute, "Сохр. слот", THEME.Card, THEME.Text, UDim2.new(0.333, -3, 0, 30), UDim2.new(0, 0, 0, 250))
+local BtnQuickLoad = makeButton(pRoute, "Загр. слот", THEME.Card, THEME.Text, UDim2.new(0.333, -3, 0, 30), UDim2.new(0.333, 2, 0, 250))
+local BtnClearRoute = makeButton(pRoute, "Очистить", Color3.fromRGB(48, 30, 34), THEME.Red, UDim2.new(0.334, -3, 0, 30), UDim2.new(0.666, 3, 0, 250))
+
+BtnRec.Activated:Connect(startRecording)
+BtnPlay.Activated:Connect(function()
+    if State.Mode == "Paused" then
+        startPlayback(true)
+    else
+        startPlayback(false)
+    end
+end)
+BtnPause.Activated:Connect(togglePause)
+BtnStop.Activated:Connect(function()
+    stopAll(false)
+end)
+BtnQuickSave.Activated:Connect(function()
+    local ok, msg = saveSlot(State.SelectedSlot)
+    refreshQuickSlots()
+    emitStatus(msg, not ok)
+end)
+BtnQuickLoad.Activated:Connect(function()
+    local ok, msg = loadSlot(State.SelectedSlot)
+    emitStatus(msg, not ok)
+end)
+BtnClearRoute.Activated:Connect(function()
+    stopAll(true)
+    State.Route = { version = VERSION, frames = {}, prompts = {}, duration = 0 }
+    emitStatus("Текущий маршрут очищен", false)
+end)
+
+--==============================================================================
+-- Вкладка 2: Конфиг (все 22 параметра)
+--==============================================================================
+local pConfig = tabPages.Config
+
+local ConfigScroll = Instance.new("ScrollingFrame")
+ConfigScroll.Size = UDim2.new(1, 0, 1, -38)
+ConfigScroll.BackgroundTransparency = 1
+ConfigScroll.BorderSizePixel = 0
+ConfigScroll.ScrollBarThickness = 4
+ConfigScroll.ScrollBarImageColor3 = THEME.Border
+ConfigScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ConfigScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+ConfigScroll.Parent = pConfig
+
+local cfgLayout = Instance.new("UIListLayout")
+cfgLayout.Padding = UDim.new(0, 5)
+cfgLayout.SortOrder = Enum.SortOrder.LayoutOrder
+cfgLayout.Parent = ConfigScroll
+
+local refreshConfigControls = {}
+local orderCounter = 0
+local function nextOrder()
+    orderCounter += 1
+    return orderCounter
+end
+
+local function makeRowFrame(height)
+    local f = Instance.new("Frame")
+    f.Size = UDim2.new(1, -6, 0, height or 30)
+    f.BackgroundColor3 = THEME.Surface
+    f.LayoutOrder = nextOrder()
+    f.Parent = ConfigScroll
+    addCorner(f, 7)
+    addStroke(f, THEME.Border, 1)
+    return f
+end
+
+-- 1. ProfileName
+do
+    local row = makeRowFrame(32)
+    makeLabel(row, "Профиль", UDim2.new(0.42, 0, 1, 0), UDim2.new(0, 8, 0, 0), THEME.Text, 11)
+    local tb = Instance.new("TextBox")
+    tb.Size = UDim2.new(0.55, -8, 0, 22)
+    tb.Position = UDim2.new(0.45, 0, 0.5, -11)
+    tb.BackgroundColor3 = THEME.Card
+    tb.TextColor3 = THEME.Text
+    tb.Font = Enum.Font.Gotham
+    tb.TextSize = 11
+    tb.ClearTextOnFocus = false
+    tb.Text = Config.ProfileName
+    tb.Parent = row
+    addCorner(tb, 5)
+    tb.FocusLost:Connect(function()
+        local cleaned = tb.Text:gsub("[%c/\\:*?\"<>|]", ""):sub(1, 32)
+        if #cleaned > 0 then
+            Config.ProfileName = cleaned
+        end
+        tb.Text = Config.ProfileName
+        emitStatus("Профиль: " .. Config.ProfileName, false)
+    end)
+    table.insert(refreshConfigControls, function()
+        tb.Text = Config.ProfileName
+    end)
+end
+
+local function makeCycleRow(labelText, keyName, options)
+    local row = makeRowFrame(30)
+    makeLabel(row, labelText, UDim2.new(0.52, 0, 1, 0), UDim2.new(0, 8, 0, 0), THEME.Text, 11)
+    local btn = makeButton(row, tostring(Config[keyName]), THEME.Card, THEME.Accent, UDim2.new(0.45, -8, 0, 22), UDim2.new(0.55, 0, 0.5, -11))
+    btn.TextSize = 11
+    local function refresh()
+        btn.Text = tostring(Config[keyName])
+    end
+    btn.Activated:Connect(function()
+        local curIdx = 1
+        for idx, opt in ipairs(options) do
+            if opt == Config[keyName] then
+                curIdx = idx
+                break
+            end
+        end
+        curIdx = (curIdx % #options) + 1
+        Config[keyName] = options[curIdx]
+        refresh()
+        emitStatus(labelText .. ": " .. tostring(Config[keyName]), false)
+    end)
+    table.insert(refreshConfigControls, refresh)
+end
+
+local function makeStepperRow(labelText, keyName, step, decimals)
+    local row = makeRowFrame(30)
+    makeLabel(row, labelText, UDim2.new(0.54, 0, 1, 0), UDim2.new(0, 8, 0, 0), THEME.Text, 11)
+    local minus = makeButton(row, "−", THEME.Card, THEME.Text, UDim2.new(0, 26, 0, 22), UDim2.new(1, -116, 0.5, -11))
+    local valLbl = makeLabel(row, "", UDim2.new(0, 56, 0, 22), UDim2.new(1, -88, 0.5, -11), THEME.Accent, 11, Enum.TextXAlignment.Center)
+    local plus = makeButton(row, "+", THEME.Card, THEME.Text, UDim2.new(0, 26, 0, 22), UDim2.new(1, -30, 0.5, -11))
+
+    local function refresh()
+        valLbl.Text = string.format("%." .. tostring(decimals or 2) .. "f", Config[keyName])
+    end
+    local function adjust(delta)
+        local lim = CONFIG_LIMITS[keyName]
+        local v = roundNum(Config[keyName] + delta, decimals or 2)
+        if lim then
+            v = clamp(v, lim[1], lim[2])
+        end
+        Config[keyName] = v
+        refresh()
+    end
+    minus.Activated:Connect(function()
+        adjust(-step)
+    end)
+    plus.Activated:Connect(function()
+        adjust(step)
+    end)
+    refresh()
+    table.insert(refreshConfigControls, refresh)
+end
+
+local function makeBoolRow(labelText, keyName)
+    local row = makeRowFrame(28)
+    makeLabel(row, labelText, UDim2.new(0.68, 0, 1, 0), UDim2.new(0, 8, 0, 0), THEME.Text, 11)
+    local btn = makeButton(row, "", THEME.Card, THEME.Muted, UDim2.new(0, 62, 0, 20), UDim2.new(1, -68, 0.5, -10))
+    btn.TextSize = 10
+    local function refresh()
+        local on = Config[keyName] == true
+        btn.Text = on and "ВКЛ" or "ВЫКЛ"
+        btn.BackgroundColor3 = on and Color3.fromRGB(28, 56, 92) or THEME.Card
+        btn.TextColor3 = on and Color3.new(1, 1, 1) or THEME.Muted
+    end
+    btn.Activated:Connect(function()
+        Config[keyName] = not Config[keyName]
+        refresh()
+        for _, fn in ipairs(refreshQuickFns) do
+            fn()
+        end
+    end)
+    refresh()
+    table.insert(refreshConfigControls, refresh)
+end
+
+makeCycleRow("Режим движения", "MoveMode", { "Human", "MoveTo", "Lerp" })
+makeStepperRow("Частота (Hz)", "SampleHz", 5, 0)
+makeStepperRow("Скорость воспроизв.", "PlaybackSpeed", 0.1, 2)
+makeStepperRow("Плавность", "Smoothness", 0.05, 2)
+makeStepperRow("Упреждение", "Lookahead", 0.2, 1)
+makeStepperRow("Радиус финиша", "ReachRadius", 0.2, 1)
+makeBoolRow("Поворот персонажа", "RotateCharacter")
+makeBoolRow("Синхр. WalkSpeed", "MatchWalkSpeed")
+makeBoolRow("Синхр. прыжков", "SyncJumps")
+makeStepperRow("Задержка прыжка (с)", "JumpCooldown", 0.05, 2)
+makeBoolRow("Авто ProximityPrompt", "AutoPrompt")
+makeStepperRow("Радиус Prompt", "PromptRadius", 1, 0)
+makeCycleRow("Метод Prompt", "PromptMethod", { "Auto", "Fire", "Hold" })
+makeBoolRow("Цикл (Loop)", "LoopPlayback")
+makeStepperRow("Пауза цикла (с)", "LoopDelay", 0.1, 2)
+makeBoolRow("Анти-застревание", "AntiStuck")
+makeStepperRow("Таймаут застр. (с)", "StuckTimeout", 0.2, 1)
+makeBoolRow("Доводка (Snap fallback)", "AllowSnapFallback")
+makeStepperRow("Порог доводки", "SnapThreshold", 2, 0)
+makeBoolRow("Сжимать паузы", "CompressIdle")
+makeBoolRow("Захват поз (Motor6D/Bone)", "RecordPoses")
+
+local function refreshAllConfigUI()
+    for _, fn in ipairs(refreshConfigControls) do
+        fn()
+    end
+    for _, fn in ipairs(refreshQuickFns) do
+        fn()
+    end
+end
+
+local BtnCfgSave = makeButton(pConfig, "Сохр. CFG", THEME.Card, THEME.Green, UDim2.new(0.333, -3, 0, 30), UDim2.new(0, 0, 1, -32))
+local BtnCfgLoad = makeButton(pConfig, "Загр. CFG", THEME.Card, THEME.Accent, UDim2.new(0.333, -3, 0, 30), UDim2.new(0.333, 2, 1, -32))
+local BtnCfgReset = makeButton(pConfig, "Сброс", THEME.Card, THEME.Red, UDim2.new(0.334, -3, 0, 30), UDim2.new(0.666, 3, 1, -32))
+
+BtnCfgSave.Activated:Connect(function()
+    local ok, msg = saveProfileToFile()
+    emitStatus(ok and ("Профиль сохранён: " .. msg) or msg, not ok)
+end)
+BtnCfgLoad.Activated:Connect(function()
+    local ok, msg = loadProfileFromFile()
+    refreshAllConfigUI()
+    emitStatus(ok and ("Профиль загружен: " .. msg) or msg, not ok)
+end)
+BtnCfgReset.Activated:Connect(function()
+    Config = getDefaultConfig()
+    refreshAllConfigUI()
+    emitStatus("Настройки сброшены по умолчанию", false)
+end)
+
+--==============================================================================
+-- Вкладка 3: Коды (AERO6R: / AERO6P: + Copy/Paste CFG + файлы)
+--==============================================================================
+local pCodes = tabPages.Codes
+
+local CodeBoxWrap = Instance.new("ScrollingFrame")
+CodeBoxWrap.Size = UDim2.new(1, 0, 0, 118)
+CodeBoxWrap.Position = UDim2.new(0, 0, 0, 0)
+CodeBoxWrap.BackgroundColor3 = THEME.Surface
+CodeBoxWrap.BorderSizePixel = 0
+CodeBoxWrap.ScrollBarThickness = 4
+CodeBoxWrap.CanvasSize = UDim2.new(0, 0, 0, 0)
+CodeBoxWrap.AutomaticCanvasSize = Enum.AutomaticSize.Y
+CodeBoxWrap.Parent = pCodes
+addCorner(CodeBoxWrap, 8)
+addStroke(CodeBoxWrap, THEME.Border, 1)
+
+local CodeBox = Instance.new("TextBox")
+CodeBox.Size = UDim2.new(1, -10, 0, 114)
+CodeBox.Position = UDim2.new(0, 5, 0, 2)
+CodeBox.AutomaticSize = Enum.AutomaticSize.Y
+CodeBox.BackgroundTransparency = 1
+CodeBox.TextColor3 = THEME.Text
+CodeBox.PlaceholderColor3 = THEME.Muted
+CodeBox.PlaceholderText = "Сюда вставляйте или копируйте коды AERO6R: (маршрут) / AERO6P: (профиль)..."
+CodeBox.Font = Enum.Font.Code
+CodeBox.TextSize = 10
+CodeBox.TextXAlignment = Enum.TextXAlignment.Left
+CodeBox.TextYAlignment = Enum.TextYAlignment.Top
+CodeBox.MultiLine = true
+CodeBox.TextWrapped = true
+CodeBox.ClearTextOnFocus = false
+CodeBox.Text = ""
+CodeBox.Parent = CodeBoxWrap
+
+local BtnExpRoute = makeButton(pCodes, "Экспорт AERO6R", Color3.fromRGB(28, 50, 82), THEME.Text, UDim2.new(0.5, -3, 0, 31), UDim2.new(0, 0, 0, 126))
+local BtnImpRoute = makeButton(pCodes, "Импорт AERO6R", THEME.Card, THEME.Green, UDim2.new(0.5, -3, 0, 31), UDim2.new(0.5, 3, 0, 126))
+
+local BtnCopyCfg = makeButton(pCodes, "Copy CFG (AERO6P)", Color3.fromRGB(28, 50, 82), THEME.Text, UDim2.new(0.5, -3, 0, 31), UDim2.new(0, 0, 0, 163))
+local BtnPasteCfg = makeButton(pCodes, "Paste CFG (AERO6P)", THEME.Card, THEME.Accent, UDim2.new(0.5, -3, 0, 31), UDim2.new(0.5, 3, 0, 163))
+
+local BtnPasteClip = makeButton(pCodes, "Вставить из буфера", THEME.Card, THEME.Text, UDim2.new(0.5, -3, 0, 30), UDim2.new(0, 0, 0, 200))
+local BtnClearBox = makeButton(pCodes, "Очистить поле", THEME.Card, THEME.Muted, UDim2.new(0.5, -3, 0, 30), UDim2.new(0.5, 3, 0, 200))
+
+local BtnExpFile = makeButton(pCodes, "В файл (export.txt)", THEME.Surface, THEME.Text, UDim2.new(0.5, -3, 0, 30), UDim2.new(0, 0, 0, 236))
+local BtnImpFile = makeButton(pCodes, "Из файла (export.txt)", THEME.Surface, THEME.Text, UDim2.new(0.5, -3, 0, 30), UDim2.new(0.5, 3, 0, 236))
+
+local CodeHint = makeLabel(pCodes, "Папка Delta: workspace/AeroRoute/", UDim2.new(1, 0, 0, 18), UDim2.new(0, 2, 0, 270), THEME.Muted, 10, Enum.TextXAlignment.Left)
+
+BtnExpRoute.Activated:Connect(function()
+    local code, err = encodeRouteCode(State.Route)
+    if not code then
+        emitStatus(err, true)
+        return
+    end
+    CodeBox.Text = code
+    local copied = Executor.setClipboard(code)
+    emitStatus("AERO6R готов (" .. #code .. " симв.)" .. (copied and " • Скопировано" or ""), false)
+end)
+
+BtnImpRoute.Activated:Connect(function()
+    local decoded, err = decodeRouteCode(CodeBox.Text)
+    if not decoded then
+        emitStatus(err, true)
+        return
+    end
+    stopAll(true)
+    State.Route = decoded
+    emitStatus("Маршрут загружен: " .. #decoded.frames .. " кадров, Prompt: " .. #decoded.prompts, false)
+end)
+
+BtnCopyCfg.Activated:Connect(function()
+    local code, err = encodeProfileCode(Config)
+    if not code then
+        emitStatus(err, true)
+        return
+    end
+    CodeBox.Text = code
+    local copied = Executor.setClipboard(code)
+    emitStatus("Copy CFG (" .. #code .. " симв.)" .. (copied and " • Скопировано" or ""), false)
+end)
+
+BtnPasteCfg.Activated:Connect(function()
+    local source = CodeBox.Text
+    if #source:gsub("%s+", "") == 0 then
+        local clip = Executor.getClipboard()
+        if clip then
+            source = clip
+            CodeBox.Text = clip
+        end
+    end
+    local cfg, err = decodeProfileCode(source)
+    if not cfg then
+        emitStatus(err, true)
+        return
+    end
+    Config = cfg
+    refreshAllConfigUI()
+    emitStatus("Профиль применён: " .. Config.ProfileName, false)
+end)
+
+BtnPasteClip.Activated:Connect(function()
+    local clip = Executor.getClipboard()
+    if clip then
+        CodeBox.Text = clip
+        emitStatus("Вставлено из буфера (" .. #clip .. " симв.)", false)
+    else
+        emitStatus("Буфер недоступен — вставьте текст в поле вручную", true)
+    end
+end)
+
+BtnClearBox.Activated:Connect(function()
+    CodeBox.Text = ""
+    emitStatus("Поле кода очищено", false)
+end)
+
+BtnExpFile.Activated:Connect(function()
+    local text = CodeBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+    if #text == 0 then
+        local code, err = encodeRouteCode(State.Route)
+        if not code then
+            emitStatus(err, true)
+            return
+        end
+        text = code
+        CodeBox.Text = code
+    end
+    local ok, res = Executor.writeFile("export.txt", text)
+    emitStatus(ok and ("Сохранено в " .. res) or res, not ok)
+end)
+
+BtnImpFile.Activated:Connect(function()
+    local data, err = Executor.readFile("export.txt")
+    if not data then
+        emitStatus(err, true)
+        return
+    end
+    CodeBox.Text = data
+    if data:sub(1, #ROUTE_PREFIX):upper() == ROUTE_PREFIX then
+        local r = decodeRouteCode(data)
+        if r then
+            State.Route = r
+            emitStatus("Загружен маршрут из export.txt (" .. #r.frames .. " кадров)", false)
+            return
+        end
+    elseif data:sub(1, #PROFILE_PREFIX):upper() == PROFILE_PREFIX then
+        local cfg = decodeProfileCode(data)
+        if cfg then
+            Config = cfg
+            refreshAllConfigUI()
+            emitStatus("Загружен профиль из export.txt", false)
+            return
+        end
+    end
+    emitStatus("Файл загружен в поле (" .. #data .. " симв.)", false)
+end)
+
+--==============================================================================
+-- Вкладка 4: Слоты 1–5
+--==============================================================================
+local pSlots = tabPages.Slots
+local slotCards = {}
+
+local function refreshSlotCards()
+    refreshQuickSlots()
+    for i = 1, 5 do
+        local infoLbl = slotCards[i]
+        local data = State.Slots[i]
+        if data and type(data.frames) == "table" and #data.frames > 0 then
+            infoLbl.Text = string.format("Кадры: %d  •  %.1fс  •  Prompt: %d  (%s)", #data.frames, data.duration or 0, #(data.prompts or {}), tostring(data.savedAt or "память"))
+            infoLbl.TextColor3 = THEME.Text
+        else
+            infoLbl.Text = "Пусто"
+            infoLbl.TextColor3 = THEME.Muted
+        end
+    end
+end
+
+for i = 1, 5 do
+    local card = Instance.new("Frame")
+    card.Size = UDim2.new(1, 0, 0, 52)
+    card.Position = UDim2.new(0, 0, 0, (i - 1) * 57)
+    card.BackgroundColor3 = THEME.Surface
+    card.Parent = pSlots
+    addCorner(card, 8)
+    addStroke(card, THEME.Border, 1)
+
+    local hdr = makeLabel(card, "Слот #" .. i, UDim2.new(0, 72, 0, 20), UDim2.new(0, 8, 0, 4), THEME.Accent, 12, Enum.TextXAlignment.Left)
+    hdr.Font = Enum.Font.GothamBold
+    local info = makeLabel(card, "Пусто", UDim2.new(1, -16, 0, 18), UDim2.new(0, 8, 0, 27), THEME.Muted, 10, Enum.TextXAlignment.Left)
+    slotCards[i] = info
+
+    local bSave = makeButton(card, "Сохр.", THEME.Card, THEME.Green, UDim2.new(0, 52, 0, 22), UDim2.new(1, -172, 0, 4))
+    local bLoad = makeButton(card, "Загр.", THEME.Card, THEME.Text, UDim2.new(0, 52, 0, 22), UDim2.new(1, -116, 0, 4))
+    local bDel = makeButton(card, "Удал.", Color3.fromRGB(48, 30, 34), THEME.Red, UDim2.new(0, 52, 0, 22), UDim2.new(1, -60, 0, 4))
+    bSave.TextSize = 10
+    bLoad.TextSize = 10
+    bDel.TextSize = 10
+
+    bSave.Activated:Connect(function()
+        State.SelectedSlot = i
+        local ok, msg = saveSlot(i)
+        refreshSlotCards()
+        emitStatus(msg, not ok)
+    end)
+    bLoad.Activated:Connect(function()
+        State.SelectedSlot = i
+        local ok, msg = loadSlot(i)
+        refreshSlotCards()
+        emitStatus(msg, not ok)
+    end)
+    bDel.Activated:Connect(function()
+        local _, msg = deleteSlot(i)
+        refreshSlotCards()
+        emitStatus(msg, false)
+    end)
+end
+
+refreshSlotCards()
+switchTab("Route")
+
+-- Обновление индикаторов UI
+local uiAccum = 0
+table.insert(State.Connections, RunService.RenderStepped:Connect(function(dt)
+    uiAccum += dt
+    if uiAccum < 0.12 then
+        return
+    end
+    uiAccum = 0
+
+    local dotColor = THEME.Muted
+    if State.Mode == "Recording" then
+        dotColor = THEME.Red
+    elseif State.Mode == "Playing" then
+        dotColor = THEME.Green
+    elseif State.Mode == "Paused" then
+        dotColor = THEME.Amber
+    end
+    HeaderDot.BackgroundColor3 = dotColor
+    PillDot.BackgroundColor3 = dotColor
+
+    InfoTop.Text = string.format("Статус: %s  •  Движение: %s", State.Mode, Config.MoveMode)
+    InfoMid.Text = string.format("Кадры: %d  •  Длит.: %.2fс  •  Prompt: %d", #State.Route.frames, State.Route.duration or 0, #(State.Route.prompts or {}))
+    InfoBot.Text = string.format("Слот: #%d  •  Профиль: %s", State.SelectedSlot, Config.ProfileName)
+end))
+
+emitStatus("AeroRoute v7.1 готов (Delta) • Профиль: " .. Config.ProfileName, false)
